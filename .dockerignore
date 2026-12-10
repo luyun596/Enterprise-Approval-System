@@ -1,0 +1,16 @@
+.git
+.venv
+venv
+**/__pycache__
+**/*.pyc
+*.sqlite3
+private_media
+staticfiles
+tmp
+output
+dist
+.env
+.env.*
+!.env.example
+.idea
+.vscode

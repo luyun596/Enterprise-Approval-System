@@ -1,0 +1,29 @@
+# Python环境和缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 本地凭据、运行数据和附件
+.env
+.env.*
+!.env.example
+*.sqlite3
+*.sqlite3-journal
+private_media/
+staticfiles/
+*.log
+
+# 临时工具、历史文档输出及打包结果
+tmp/
+output/
+dist/
+
+# 编辑器本机配置
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

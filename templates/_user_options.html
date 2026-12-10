@@ -1,0 +1,1 @@
+{% for u in users %}{% if u.confirmed and u.is_active %}<option value="{{ u.id }}">{{ u.name }}（{{ u.username }}）</option>{% endif %}{% endfor %}
