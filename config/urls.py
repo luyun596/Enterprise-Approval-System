@@ -2,10 +2,11 @@ from django.urls import path
 from django.contrib.auth import views as auth
 from django.contrib.staticfiles.urls import staticfiles_urlpatterns
 from approval import views as v
+from approval.forms import LoginForm
 urlpatterns=[
  path('',v.dashboard,name='dashboard'),
  path('accounts/register/',v.register,name='register'),
- path('accounts/login/',auth.LoginView.as_view(template_name='login.html'),name='login'),
+ path('accounts/login/',auth.LoginView.as_view(template_name='login.html', authentication_form=LoginForm, redirect_authenticated_user=True),name='login'),
  path('accounts/logout/',auth.LogoutView.as_view(),name='logout'),
  path('accounts/profile/',v.profile,name='profile'),path('accounts/password/',v.password,name='password'),
  path('applications/',v.applications,name='applications'),

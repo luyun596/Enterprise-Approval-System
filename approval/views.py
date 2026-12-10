@@ -1,7 +1,6 @@
 import hashlib, json, uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from functools import wraps
 from decimal import Decimal
 from django.conf import settings
 from django.contrib import messages
@@ -18,18 +17,13 @@ from django.utils import timezone
 from django.views.decorators.http import require_POST
 from PIL import Image
 from .models import *
-from .forms import RegisterForm, ProfileForm
+from .forms import (RegisterForm, ProfileForm, UserAccessForm, DepartmentForm,
+                    DepartmentStateForm, AssignmentForm, GrantForm)
+from .permissions import manager_required, can_apply
 from .services import visible_applications, transition, BusinessError, money
 
-def manager_required(fn):
- @login_required
- @wraps(fn)
- def wrapped(request,*args,**kwargs):
-  if not request.user.manager: return HttpResponse('没有系统管理权限。',status=403)
-  return fn(request,*args,**kwargs)
- return wrapped
-
 def register(request):
+ if request.user.is_authenticated: return redirect('dashboard')
  form=RegisterForm(request.POST or None)
  if request.method=='POST' and form.is_valid():
   try:
@@ -43,7 +37,11 @@ def register(request):
 def profile(request):
  form=ProfileForm(request.POST or None,instance=request.user)
  if request.method=='POST' and form.is_valid():
-  form.save();messages.success(request,'个人信息已保存。');return redirect('profile')
+  try:
+   with transaction.atomic(): form.save()
+  except IntegrityError: form.add_error('email','邮箱已存在，请使用其他邮箱。')
+  else:
+   messages.success(request,'个人信息已保存。');return redirect('profile')
  return render(request,'form.html',{'form':form,'heading':'个人信息','button':'保存','extra':'部门及角色由管理员确认和授予。'})
 
 @login_required
@@ -85,8 +83,8 @@ def applications(request):
 @login_required
 def create(request,kind):
  if kind not in dict(Application.TYPES): return HttpResponse('业务不存在。',status=404)
- if not request.user.confirmed or not request.user.department_id:
-  messages.error(request,'管理员确认部门后才可新建申请。');return redirect('dashboard')
+ if not can_apply(request.user):
+  messages.error(request,'请先由管理员确认部门；所属部门必须为启用状态。');return redirect('dashboard')
  if request.method=='POST':
   with transaction.atomic():
    app=Application.objects.create(kind=kind,applicant=request.user,department=request.user.department)
@@ -148,7 +146,7 @@ def action(request,pk,action):
 @require_POST
 def copy_application(request,pk):
  old=get_object_or_404(Application,pk=pk,applicant=request.user,status__in=['REJECTED','WITHDRAWN'])
- if not request.user.confirmed or not request.user.department_id: return HttpResponse('部门未确认。',status=403)
+ if not can_apply(request.user): return HttpResponse('部门未确认或所属部门已停用。',status=403)
  payload=json.loads(json.dumps(old.payload))
  for row in payload.get('items',[])+payload.get('quotes',[]): row['files']=[]
  app=Application.objects.create(kind=old.kind,title=old.title,note=old.note,payload=payload,applicant=request.user,department=request.user.department,source=old,related=old.related)
@@ -245,51 +243,107 @@ def statistics(request):
  amounts=[{'name':label,'amount':qs.filter(kind=kind,status='APPROVED').aggregate(value=Sum('amount'))['value'] or Decimal(0)} for kind,label in Application.TYPES]
  return render(request,'statistics.html',{'total':total,'states':states,'amounts':amounts})
 
+def user_access_snapshot(user):
+ return {
+  'department':user.department_id, 'confirmed':user.confirmed,
+  'manager':user.manager, 'active':user.is_active,
+  'roles':list(user.roles.order_by('id').values_list('code',flat=True)),
+ }
+
+
+def validate_management_form(form_class, data):
+ form=form_class(data)
+ if not form.is_valid():
+  errors=[]
+  for field, messages_list in form.errors.items():
+   label=form.fields[field].label if field in form.fields else '表单'
+   errors.append(str(label)+'：'+'；'.join(messages_list))
+  raise BusinessError(' '.join(errors))
+ return form.cleaned_data
+
+
 @manager_required
 def management(request):
  error=''
+ status=200
  if request.method=='POST':
   try:
    with transaction.atomic():
-    op=request.POST.get('op');detail={}
+    op=request.POST.get('op')
     if op=='user':
-     u=get_object_or_404(User,pk=request.POST.get('user'))
-     dept=get_object_or_404(Department,pk=request.POST.get('department'),active=True)
-     detail={'before':{'department':u.department_id,'confirmed':u.confirmed,'manager':u.manager,'active':u.is_active,'roles':list(u.roles.values_list('code',flat=True))}}
-     u.department=dept;u.confirmed=request.POST.get('confirmed')=='on';u.manager=request.POST.get('manager')=='on';u.is_active=request.POST.get('active')=='on'
-     if u.pk==request.user.pk and (not u.manager or not u.is_active): raise BusinessError('不能停用自己或移除自己的管理权限。')
-     u.save();u.roles.set(Role.objects.filter(pk__in=request.POST.getlist('roles')))
-     detail['after']={'department':u.department_id,'confirmed':u.confirmed,'manager':u.manager,'active':u.is_active,'roles':list(u.roles.values_list('code',flat=True))};target=f'user:{u.pk}'
+     data=validate_management_form(UserAccessForm,request.POST)
+     user=User.objects.select_for_update().get(pk=data['user'].pk)
+     before=user_access_snapshot(user)
+     if user.pk==request.user.pk and (not data['manager'] or not data['active'] or not data['confirmed']):
+      raise BusinessError('不能停用自己、取消本人部门确认或移除自己的管理权限。')
+     user.department=data['department'];user.confirmed=data['confirmed']
+     user.manager=data['manager'];user.is_active=data['active']
+     user.save(update_fields=['department','confirmed','manager','is_active'])
+     user.roles.set(data['roles'])
+     target=f'user:{user.pk}'
+     detail={'before':before,'after':user_access_snapshot(user)}
     elif op=='department':
-     name=request.POST.get('name','').strip()
-     if not name or len(name)>80: raise BusinessError('部门名称必填，最多80字。')
-     dept,_=Department.objects.get_or_create(name=name);target=f'department:{dept.pk}';detail={'name':name}
+     data=validate_management_form(DepartmentForm,request.POST)
+     department,created=Department.objects.get_or_create(name=data['name'])
+     if not created: raise BusinessError('部门名称已存在。')
+     target=f'department:{department.pk}';detail={'name':department.name,'active':True}
+    elif op=='department_state':
+     data=validate_management_form(DepartmentStateForm,request.POST)
+     department=Department.objects.select_for_update().get(pk=data['department'].pk)
+     before=department.active;department.active=data['active'];department.save(update_fields=['active'])
+     target=f'department:{department.pk}'
+     detail={'name':department.name,'before':{'active':before},'after':{'active':department.active}}
     elif op=='assignment':
-     purpose=request.POST.get('purpose')
-     if purpose not in dict(ApproverAssignment.PURPOSES): raise BusinessError('职责无效。')
-     dept=get_object_or_404(Department,pk=request.POST.get('department')) if purpose=='head' else None
-     u=get_object_or_404(User,pk=request.POST.get('primary'),is_active=True,confirmed=True)
-     alt=get_object_or_404(User,pk=request.POST['alternate'],is_active=True,confirmed=True) if request.POST.get('alternate') else None
-     rows=ApproverAssignment.objects.filter(purpose=purpose,department=dept)
-     if rows.count()>1: raise BusinessError('配置重复，请先检查数据库。')
+     data=validate_management_form(AssignmentForm,request.POST)
+     department=data['department'] if data['purpose']=='head' else None
+     # 锁定同一职责的参照记录，避免同一管理页面的重复配置。
+     if department: Department.objects.select_for_update().get(pk=department.pk)
+     else: Role.objects.select_for_update().get(code=data['purpose'])
+     rows=ApproverAssignment.objects.filter(purpose=data['purpose'],department=department)
+     if rows.count()>1: raise BusinessError('审批人员配置重复，请先检查数据。')
      before=list(rows.values('primary_id','alternate_id'))
-     assignment,_=ApproverAssignment.objects.update_or_create(purpose=purpose,department=dept,defaults={'primary':u,'alternate':alt})
-     target=f'assignment:{assignment.pk}';detail={'before':before,'primary':u.id,'alternate':alt.id if alt else None}
+     assignment,_=ApproverAssignment.objects.update_or_create(
+      purpose=data['purpose'],department=department,
+      defaults={'primary':data['primary'],'alternate':data['alternate']},
+     )
+     target=f'assignment:{assignment.pk}'
+     detail={'before':before,'primary':assignment.primary_id,'alternate':assignment.alternate_id}
     elif op=='grant':
-     u=get_object_or_404(User,pk=request.POST.get('user'))
-     enterprise=request.POST.get('enterprise')=='on'
-     dept=None if enterprise else get_object_or_404(Department,pk=request.POST.get('department'))
-     DataGrant.objects.get_or_create(user=u,department=dept,enterprise=enterprise);target=f'user:{u.pk}';detail={'department':dept.id if dept else None,'enterprise':enterprise}
+     data=validate_management_form(GrantForm,request.POST)
+     user=User.objects.select_for_update().get(pk=data['user'].pk)
+     department=None if data['enterprise'] else data['department']
+     grant,created=DataGrant.objects.get_or_create(user=user,department=department,enterprise=data['enterprise'])
+     target=f'user:{user.pk}'
+     detail={'department':grant.department_id,'enterprise':grant.enterprise,'created':created}
     elif op=='revoke':
-     g=get_object_or_404(DataGrant,pk=request.POST.get('grant'));target=f'user:{g.user_id}';detail={'department':g.department_id,'enterprise':g.enterprise};g.delete()
+     try: grant_id=int(request.POST.get('grant',''))
+     except (ValueError,TypeError): raise BusinessError('查询授权编号无效。')
+     grant=get_object_or_404(DataGrant,pk=grant_id)
+     User.objects.select_for_update().get(pk=grant.user_id)
+     target=f'user:{grant.user_id}'
+     detail={'department':grant.department_id,'enterprise':grant.enterprise}
+     grant.delete()
     elif op=='threshold':
-     value=str(money(request.POST.get('value'),'高金额阈值',True));old=SystemSetting.objects.filter(key='threshold').values_list('value',flat=True).first()
-     SystemSetting.objects.update_or_create(key='threshold',defaults={'value':value});target='threshold';detail={'before':old,'after':value}
+     value=str(money(request.POST.get('value'),'高金额阈值',True))
+     old=SystemSetting.objects.filter(key='threshold').values_list('value',flat=True).first()
+     SystemSetting.objects.update_or_create(key='threshold',defaults={'value':value})
+     target='threshold';detail={'before':old,'after':value}
     else: raise BusinessError('管理操作不存在。')
     Audit.objects.create(actor=request.user,action=op,target=target,detail=detail)
-   messages.success(request,'管理配置已保存并记录审计。');return redirect('management')
-  except (BusinessError,IntegrityError,ValueError) as e: error=e.message if isinstance(e,BusinessError) else '输入无效或记录重复。'
- return render(request,'management.html',{'error':error,'users':User.objects.select_related('department','requested_department').prefetch_related('roles').order_by('id'),'departments':Department.objects.all(),'roles':Role.objects.all(),'assignments':ApproverAssignment.objects.select_related('department','primary','alternate'),'grants':DataGrant.objects.select_related('user','department'),'audits':Audit.objects.select_related('actor')[:30],'threshold':SystemSetting.objects.filter(key='threshold').first()})
+   messages.success(request,'管理配置已保存并记录审计。')
+   return redirect('management')
+  except (BusinessError,IntegrityError,ValueError) as exc:
+   error=exc.message if isinstance(exc,BusinessError) else '输入无效或记录重复。'
+   status=400
+ return render(request,'management.html',{
+  'error':error,
+  'users':User.objects.select_related('department','requested_department').prefetch_related('roles').order_by('id'),
+  'departments':Department.objects.all(), 'roles':Role.objects.all(),
+  'assignments':ApproverAssignment.objects.select_related('department','primary','alternate'),
+  'grants':DataGrant.objects.select_related('user','department'),
+  'audits':Audit.objects.select_related('actor')[:30],
+  'threshold':SystemSetting.objects.filter(key='threshold').first(),
+ },status=status)
 
 @login_required
 def independent_module(request):

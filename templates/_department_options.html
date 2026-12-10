@@ -1,1 +1,1 @@
-{% for d in departments %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}
+{% for d in departments %}{% if d.active %}<option value="{{ d.id }}">{{ d.name }}</option>{% endif %}{% endfor %}

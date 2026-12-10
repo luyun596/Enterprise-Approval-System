@@ -8,16 +8,23 @@ from django.db import transaction
 from django.db.models import Q, F
 from django.utils import timezone
 from .models import *
+from .permissions import can_apply
 
 class BusinessError(Exception):
  def __init__(self,message,status=400): self.message=message; self.status=status
 
 def visible_applications(user):
- q=Q(applicant=user)|Q(nodes__assignee=user)
+ # 查询授权仅覆盖已提交申请，草稿只允许申请人本人查看。
+ if not user.is_authenticated or not user.is_active:
+  return Application.objects.none()
+ own=Q(applicant=user)
+ assigned=Q(nodes__assignee=user) & ~Q(status='DRAFT')
  grants=DataGrant.objects.filter(user=user)
- if grants.filter(enterprise=True).exists(): return Application.objects.all()
- q |= Q(department_id__in=grants.filter(enterprise=False).values('department_id')) & ~Q(status='DRAFT')
- return Application.objects.filter(q).distinct()
+ if grants.filter(enterprise=True).exists():
+  return Application.objects.filter(own | ~Q(status='DRAFT')).distinct()
+ departments=grants.filter(enterprise=False).values('department_id')
+ authorized=Q(department_id__in=departments) & ~Q(status='DRAFT')
+ return Application.objects.filter(own | assigned | authorized).distinct()
 
 def require_text(value,label,limit=300):
  value=str(value or '').strip()
@@ -158,7 +165,7 @@ def transition(app_id,user,action,version,key,opinion='',node_id=None):
  if app.version!=version: raise BusinessError('申请状态已变化，请刷新后操作。',409)
  previous_status=app.status
  if action=='submit':
-  if not user.confirmed or not user.department_id: raise BusinessError('请先由管理员确认部门。',403)
+  if not can_apply(user): raise BusinessError('请先确认部门，且所属部门必须为启用状态。',403)
   if app.status!='DRAFT': raise BusinessError('只有草稿可以提交。',409)
   app.department=user.department
   validate_business(app)
@@ -171,6 +178,7 @@ def transition(app_id,user,action,version,key,opinion='',node_id=None):
   if app.status!='IN_REVIEW': raise BusinessError('当前申请不可撤回。',409)
   app.status='WITHDRAWN'
  elif action in ['approve','reject']:
+  if not user.is_active or not user.confirmed: raise BusinessError('当前账号未确认或已停用。',403)
   if app.status!='IN_REVIEW': raise BusinessError('申请状态已变化。',409)
   node=app.nodes.select_for_update().filter(status='PENDING').first()
   if not node or node.id!=node_id: raise BusinessError('该节点已处理或尚未激活。',409)
