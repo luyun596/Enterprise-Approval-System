@@ -26,17 +26,117 @@ def visible_applications(user):
  authorized=Q(department_id__in=departments) & ~Q(status='DRAFT')
  return Application.objects.filter(own | assigned | authorized).distinct()
 
+def optional_text(value, label, limit=3000):
+ if value is None: return ''
+ if not isinstance(value,str) or len(value.strip())>limit:
+  raise BusinessError(f'{label}格式错误或超过{limit}字。')
+ return value.strip()
+
+def clean_payload(kind,payload):
+ # 草稿允许留空，但字段类型、长度和行数仍须检查。
+ if not isinstance(payload,dict): raise BusinessError('表单格式错误。')
+ fields={
+  'purchase': {'reason':3000,'expected_date':30,'project':300,'budget':100,'selection_reason':3000,'non_lowest_reason':3000,'single_source_reason':3000},
+  'travel': {'origin':300,'destination':300,'start_at':40,'end_at':40,'purpose':3000,'companions':300,'transport':300,'budget':100,'zero_reason':3000},
+  'reimbursement': {'description':3000,'independent_reason':3000},
+ }
+ labels={'reason':'采购原因','expected_date':'期望到货日期','project':'所属项目','budget':'预算',
+         'selection_reason':'选择供应商理由','non_lowest_reason':'非最低价原因','single_source_reason':'单一来源原因',
+         'origin':'出发地点','destination':'目的地','start_at':'开始时间','end_at':'结束时间',
+         'purpose':'用途或目的','companions':'同行人员','transport':'交通方式','zero_reason':'零预算说明',
+         'description':'报销说明','independent_reason':'独立报销说明','name':'物品名称','spec':'规格',
+         'quantity':'数量','unit':'单位','unit_price':'单价','supplier':'供应商名称','quoted_date':'报价日期',
+         'amount':'金额','basis':'报价依据','url':'购买链接','category':'费用类型','occurred_on':'发生日期',
+         'receipt_number':'票据号码','no_receipt_reason':'无票原因'}
+ def read_fields(source,limits):
+  out={}
+  for key,limit in limits.items():
+   value=source.get(key,'')
+   if key in ['budget','amount','quantity','unit_price'] and type(value) in (int,float): value=str(value)
+   out[key]=optional_text(value,labels[key],limit)
+  return out
+ d=read_fields(payload,fields[kind])
+ def read_rows(key,limits,maximum,flag=None,attachments=False):
+  rows=payload.get(key,[])
+  if not isinstance(rows,list) or len(rows)>maximum or not all(isinstance(r,dict) for r in rows):
+   raise BusinessError(('供应商报价' if key=='quotes' else '业务明细')+f'格式错误或超过{maximum}条。')
+  result=[]
+  for r in rows:
+   item=read_fields(r,limits)
+   if flag:
+    value=r.get(flag,False)
+    if not isinstance(value,bool): raise BusinessError('勾选项格式错误，请重新选择。')
+    item[flag]=value
+   if attachments:
+    ids=r.get('files',[])
+    if not isinstance(ids,list) or len(ids)>20 or any(type(i) is not int or i<=0 for i in ids):
+     raise BusinessError('附件列表格式错误。')
+    item['files']=ids
+   result.append(item)
+  return result
+ if kind=='purchase':
+  d['items']=read_rows('items',{'name':120,'spec':120,'quantity':100,'unit':20,'unit_price':100},100)
+  d['quotes']=read_rows('quotes',{'supplier':120,'quoted_date':30,'amount':100,'basis':3000,'url':1000},20,'selected',True)
+ elif kind=='reimbursement':
+  d['items']=read_rows('items',{'category':20,'occurred_on':30,'purpose':300,'amount':100,'receipt_number':100,'no_receipt_reason':300},100,'no_receipt',True)
+ return d
+
+def travel_days(data):
+ try:
+  start=datetime.fromisoformat(data.get('start_at',''));end=datetime.fromisoformat(data.get('end_at',''))
+  if start.tzinfo or end.tzinfo: raise ValueError()
+ except (ValueError,TypeError): raise BusinessError('请填写有效的开始和结束时间。')
+ if end<start: raise BusinessError('结束时间不得早于开始时间。')
+ return (end.date()-start.date()).days+1
+
+def business_preview(app):
+ # 草稿不写入正式明细表；只计算预览金额，提交时仍会完整校验。
+ if app.status!='DRAFT':
+  quotes=list(app.quotes.prefetch_related('files'));expenses=list(app.expenses.prefetch_related('receipts'))
+  quotes=[{'supplier':q.supplier,'amount':q.amount,'selected':q.selected,'quoted_date':q.quoted_date,'basis':q.basis,'url':q.url,'files':list(q.files.all())} for q in quotes]
+  expenses=[{'category':e.category,'amount':e.amount,'occurred_on':e.occurred_on,'purpose':e.purpose,'receipt_number':e.receipt_number,'no_receipt':e.no_receipt,'no_receipt_reason':e.no_receipt_reason,'receipts':list(e.receipts.all())} for e in expenses]
+  return {'payload':app.snapshot.get('payload',app.payload),'display_amount':app.amount,
+          'purchase_rows':app.purchase_items.all(),'quote_rows':quotes,'expense_rows':expenses}
+ data=clean_payload(app.kind,app.payload)
+ files={f.id:f for f in app.attachments.all()}
+ total=Decimal('0.00');complete=True
+ for row in data.get('items',[]):
+  try:
+   if app.kind=='purchase':
+    qty=money(row['quantity'],'数量',True,3);price=money(row['unit_price'],'单价')
+    amount=(qty*price).quantize(Decimal('.01'),rounding=ROUND_HALF_UP)
+    if amount>=Decimal('1000000000000'): raise BusinessError('行金额超出范围。')
+   else: amount=money(row['amount'],'费用金额',True)
+   row['amount']=amount;total+=amount
+  except BusinessError:
+   row['amount']=None;complete=False
+  row['receipts']=[files[i] for i in row.get('files',[]) if i in files]
+ for row in data.get('quotes',[]):
+  row['files']=[files[i] for i in row['files'] if i in files]
+  if row['url']:
+   try: URLValidator(schemes=['http','https'])(row['url'])
+   except ValidationError: row['url']=''
+ if app.kind=='travel':
+  try: total=money(data['budget'],'差旅预算')
+  except BusinessError: complete=False
+  try: data['days']=travel_days(data)
+  except BusinessError: pass
+ elif not data['items']: complete=False
+ return {'payload':data,'display_amount':total if complete and total<Decimal('1000000000000') else None,
+         'purchase_rows':data.get('items',[]),'quote_rows':data.get('quotes',[]),'expense_rows':data.get('items',[])}
+
 def require_text(value,label,limit=300):
- value=str(value or '').strip()
+ value=optional_text(value,label,limit)
  if not value or len(value)>limit: raise BusinessError(f'{label}必填，且最多{limit}字。')
  return value
 
 def money(value,label,positive=False,places=2):
  try:
+  if isinstance(value,bool) or not isinstance(value,(str,int,float,Decimal)): raise ValueError()
   n=Decimal(str(value))
-  if not n.is_finite() or n<0 or (positive and n<=0) or n>=Decimal('1000000000000') or n.as_tuple().exponent < -places: raise ValueError()
+  if not n.is_finite() or n<0 or (positive and n<=0) or n>=(Decimal('1000000000') if places==3 else Decimal('1000000000000')) or n.as_tuple().exponent < -places: raise ValueError()
   return n
- except (InvalidOperation, ValueError, TypeError): raise BusinessError(f'{label}须为有效的非负数，最多{places}位小数'+('且必须大于0。' if positive else '。'))
+ except (InvalidOperation, ValueError, TypeError): raise BusinessError(f'{label}须为有效的非负数，最多{places}位小数且不能超出范围'+('且必须大于0。' if positive else '。'))
 
 def day(value,label):
  try: return date.fromisoformat(value)
@@ -54,8 +154,9 @@ def file_ids(app,values,used=None):
    used.update([f.id,f.sha256])
  return files
 
+@transaction.atomic
 def validate_business(app):
- d=app.payload
+ d=clean_payload(app.kind,app.payload)
  require_text(app.title,'标题',160)
  if not isinstance(d,dict): raise BusinessError('表单格式不正确。')
  rows=d.get('items',[])
@@ -75,19 +176,21 @@ def validate_business(app):
   quotes=d.get('quotes',[])
   if not isinstance(quotes,list) or not all(isinstance(r,dict) for r in quotes) or not 1<=len(quotes)<=20: raise BusinessError('请填写1至20家供应商报价。')
   if len(quotes)<2: require_text(d.get('single_source_reason'),'单一来源原因',3000)
-  seen=set(); selected=[]; amounts=[]
+  seen=set(); selected=[]; amounts=[];used_files=set()
   for r in quotes:
    supplier=require_text(r.get('supplier'),'供应商名称',120)
    if supplier.casefold() in seen: raise BusinessError('供应商名称不能重复。')
    seen.add(supplier.casefold());amount=money(r.get('amount'),'报价金额');amounts.append(amount)
    files=file_ids(app,r.get('files',[]))
+   if used_files.intersection(f.id for f in files): raise BusinessError('同一附件不能同时归属多家供应商。')
+   used_files.update(f.id for f in files)
    basis=str(r.get('basis','')).strip()
    if not basis and not files: raise BusinessError('每家供应商须填写报价依据或上传报价附件。')
    url=str(r.get('url','')).strip()
    if url:
     try: URLValidator(schemes=['http','https'])(url)
     except ValidationError: raise BusinessError('购买链接须为有效的HTTP或HTTPS地址。')
-    if not files: raise BusinessError('线上采购须上传截图。')
+    if not any(f.mime in ['image/jpeg','image/png'] for f in files): raise BusinessError('线上采购须上传并关联JPEG或PNG截图。')
    q=Quote.objects.create(application=app,supplier=supplier,quoted_date=day(r.get('quoted_date'),'报价日期'),amount=amount,basis=basis,url=url,selected=bool(r.get('selected')))
    app.attachments.filter(id__in=[x.id for x in files]).update(quote=q)
    if q.selected: selected.append(q)
@@ -97,12 +200,7 @@ def validate_business(app):
   if total>budget: raise BusinessError('采购预计总额超过预算上限。')
  elif app.kind=='travel':
   for k,label in [('origin','出发地点'),('destination','目的地'),('purpose','出差目的'),('transport','交通方式')]: require_text(d.get(k),label,3000)
-  try:
-   start=datetime.fromisoformat(d.get('start_at',''));end=datetime.fromisoformat(d.get('end_at',''))
-   if start.tzinfo or end.tzinfo: raise ValueError()
-  except (ValueError,TypeError): raise BusinessError('请填写有效的开始和结束时间。')
-  if end<start: raise BusinessError('结束时间不得早于开始时间。')
-  d['days']=(end.date()-start.date()).days+1
+  d['days']=travel_days(d)
   total=money(d.get('budget'),'差旅预算')
   if total==0: require_text(d.get('zero_reason'),'零预算说明',3000)
  elif app.kind=='reimbursement':

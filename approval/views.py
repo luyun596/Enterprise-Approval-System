@@ -20,7 +20,8 @@ from .models import *
 from .forms import (RegisterForm, ProfileForm, UserAccessForm, DepartmentForm,
                     DepartmentStateForm, AssignmentForm, GrantForm)
 from .permissions import manager_required, can_apply
-from .services import visible_applications, transition, BusinessError, money
+from .services import (visible_applications, transition, BusinessError, money,
+                       clean_payload, business_preview)
 
 def register(request):
  if request.user.is_authenticated: return redirect('dashboard')
@@ -100,7 +101,7 @@ def edit(request,pk):
  if request.method=='POST':
   try:
    payload=json.loads(request.POST.get('payload','{}'))
-   if not isinstance(payload,dict): raise BusinessError('表单格式错误。')
+   payload=clean_payload(app.kind,payload)
    title=request.POST.get('title','').strip();note=request.POST.get('note','')
    if len(title)>160 or len(note)>5000 or len(json.dumps(payload))>150000: raise BusinessError('表单内容过长。')
    related=None
@@ -114,7 +115,10 @@ def edit(request,pk):
   except (ValueError,TypeError): messages.error(request,'表单数据无效。');status=400
   except BusinessError as e: messages.error(request,e.message);status=e.status
   # 校验失败仍显示刚才输入的数据。
-  if isinstance(locals().get('payload'),dict): app.payload=payload
+  if isinstance(locals().get('payload'),dict):
+   try: app.payload=clean_payload(app.kind,payload)
+   except BusinessError: pass
+  if 'related' in locals(): app.related=related
   app.title=request.POST.get('title','');app.note=request.POST.get('note','')
  return render(request,'edit.html',{'app':app,'related_options':Application.objects.filter(applicant=request.user,status='APPROVED',kind__in=['purchase','travel']),'categories':ExpenseItem.CATEGORIES},status=status)
 
@@ -124,7 +128,7 @@ def detail(request,pk):
  current=app.nodes.filter(status='PENDING').select_related('assignee').first()
  source=app.source if app.source_id and visible_applications(request.user).filter(pk=app.source_id).exists() else None
  related=app.related if app.related_id and visible_applications(request.user).filter(pk=app.related_id).exists() else None
- return render(request,'detail.html',{'app':app,'current':current,'can_approve':bool(current and current.assignee_id==request.user.id and app.applicant_id!=request.user.id),'action_key':uuid.uuid4().hex,'source':source,'related':related,'records':app.records.select_related('actor','node'),'attachments':app.attachments.select_related('uploader'),'payload':app.snapshot.get('payload',app.payload)})
+ return render(request,'detail.html',{**business_preview(app),'app':app,'current':current,'can_approve':bool(current and current.assignee_id==request.user.id and app.applicant_id!=request.user.id),'action_key':uuid.uuid4().hex,'source':source,'related':related,'records':app.records.select_related('actor','node'),'attachments':app.attachments.select_related('uploader')})
 
 @login_required
 @require_POST
