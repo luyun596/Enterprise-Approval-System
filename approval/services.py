@@ -229,78 +229,154 @@ def validate_business(app):
  return total
 
 def resolve_route(app):
- setting=SystemSetting.objects.filter(key='threshold').first()
- threshold=money(setting.value if setting else '10000.00','审批阈值',True)
- route=[]
- purposes=['head','finance']+(['leader'] if app.amount>=threshold else [])
- for purpose in purposes:
-  query=ApproverAssignment.objects.filter(purpose=purpose,department_id=app.department_id if purpose=='head' else None)
-  if query.count()!=1: raise BusinessError('审批人员配置缺失或不唯一，请联系管理员。')
-  assignment=query.get();u=assignment.primary
-  if not u.is_active or not u.confirmed or u.id==app.applicant_id: u=assignment.alternate
-  if not u or not u.is_active or not u.confirmed or u.id==app.applicant_id: raise BusinessError('审批人不可用或将审批本人申请，请配置非本人的替代人。')
-  route.append({'order':len(route)+1,'name':dict(ApproverAssignment.PURPOSES)[purpose],'user_id':u.id,'name_snapshot':str(u)})
- return route,str(threshold)
+    setting = SystemSetting.objects.filter(key='threshold').first()
+    threshold = money(setting.value if setting else '10000.00', '审批阈值', True)
+    purposes = ['head', 'finance']
+    if app.amount >= threshold:
+        purposes.append('leader')
+    route = []
+    for purpose in purposes:
+        name = dict(ApproverAssignment.PURPOSES)[purpose]
+        department_id = app.department_id if purpose == 'head' else None
+        assignments = ApproverAssignment.objects.select_related('primary', 'alternate')
+        try:
+            assignment = assignments.get(purpose=purpose, department_id=department_id)
+        except (ApproverAssignment.DoesNotExist, ApproverAssignment.MultipleObjectsReturned):
+            raise BusinessError(f'{name}配置缺失或不唯一，请联系管理员。')
+        for person in (assignment.primary, assignment.alternate):
+            if person and person.is_active and person.confirmed and person.pk != app.applicant_id:
+                break
+        else:
+            raise BusinessError(f'{name}不可用或将审批本人申请，请配置非本人的替代人。')
+        route.append({'order': len(route) + 1, 'name': name, 'purpose': purpose,
+                      'user_id': person.pk, 'name_snapshot': str(person)})
+    return route, str(threshold)
 
-def notify(app,recipient,title,event):
- Notification.objects.get_or_create(recipient=recipient,event_key=f'{app.id}:{app.version}:{event}',defaults={'application':app,'title':title})
 
-def digest_payload(action,version,opinion):
- return hashlib.sha256(json.dumps([action,str(version),opinion],ensure_ascii=False).encode()).hexdigest()
+def notify(app, recipient, title, event):
+    Notification.objects.get_or_create(
+        recipient=recipient, event_key=f'{app.pk}:{app.version}:{event}',
+        defaults={'application': app, 'title': title})
+
+
+def submit_draft(app, user):
+    if not can_apply(user):
+        raise BusinessError('请先确认部门，且所属部门必须为启用状态。', 403)
+    if app.status != 'DRAFT':
+        raise BusinessError('只有草稿可以提交。', 409)
+    app.department = user.department
+    validate_business(app)
+    route, threshold = resolve_route(app)
+    basis = {'purchase': '采购预计总额', 'travel': '差旅预算', 'reimbursement': '报销合计'}
+    app.snapshot = {
+        'applicant_id': user.pk, 'applicant': str(user),
+        'department_id': app.department_id, 'department': str(app.department),
+        'title': app.title, 'note': app.note, 'related_id': app.related_id,
+        'payload': app.payload, 'amount': str(app.amount), 'amount_basis': basis[app.kind],
+        'threshold': threshold, 'comparison': '>=', 'route': route,
+    }
+    app.status = 'IN_REVIEW'
+    app.submitted_at = timezone.now()
+    for step in route:
+        app.nodes.create(order=step['order'], name=step['name'], assignee_id=step['user_id'],
+                         status='PENDING' if step['order'] == 1 else 'WAITING')
+
+
+def current_step(app):
+    if app.status != 'IN_REVIEW':
+        raise BusinessError('申请已结束或尚未提交，请刷新详情。', 409)
+    try:
+        return app.nodes.select_for_update().get(status='PENDING')
+    except (ApprovalNode.DoesNotExist, ApprovalNode.MultipleObjectsReturned):
+        raise BusinessError('当前审批节点异常，请联系管理员。', 409)
+
+
+def decide(app, node, user, action, node_id, opinion):
+    if node.id != node_id:
+        raise BusinessError('该节点已处理或尚未激活。', 409)
+    if not user.is_active or not user.confirmed:
+        raise BusinessError('当前账号未确认或已停用。', 403)
+    if node.assignee_id != user.id or app.applicant_id == user.id:
+        raise BusinessError('只能审批分配给自己的当前节点，禁止自审。', 403)
+    if action == 'reject':
+        require_text(opinion, '驳回原因', 3000)
+        node.status = 'REJECTED'
+        app.status = 'REJECTED'
+    else:
+        node.status = 'APPROVED'
+        if node.order == len(app.snapshot['route']):
+            app.status = 'APPROVED'
+        else:
+            activated = app.nodes.filter(order=node.order + 1, status='WAITING').update(status='PENDING')
+            if activated != 1:
+                raise BusinessError('下一审批节点异常，请联系管理员。', 409)
+    node.finished_at = timezone.now()
+    node.save(update_fields=['status', 'finished_at'])
+
 
 @transaction.atomic
-def transition(app_id,user,action,version,key,opinion='',node_id=None):
- app=Application.objects.select_for_update().get(pk=app_id)
- if action in ['submit','withdraw'] and app.applicant_id!=user.id: raise BusinessError('只能操作本人申请。',403)
- if not key or len(key)>100: raise BusinessError('操作令牌无效，请刷新页面。')
- digest=digest_payload(action,version,opinion)
- old=ActionRequest.objects.filter(application=app,actor=user,action=action,key=key).first()
- if old:
-  if old.digest!=digest: raise BusinessError('同一操作令牌不能用于不同内容。',409)
-  return app
- try: version=int(version)
- except (ValueError,TypeError): raise BusinessError('版本号无效。',409)
- if app.version!=version: raise BusinessError('申请状态已变化，请刷新后操作。',409)
- previous_status=app.status
- if action=='submit':
-  if not can_apply(user): raise BusinessError('请先确认部门，且所属部门必须为启用状态。',403)
-  if app.status!='DRAFT': raise BusinessError('只有草稿可以提交。',409)
-  app.department=user.department
-  validate_business(app)
-  route,threshold=resolve_route(app)
-  app.snapshot={'applicant':str(user),'department':str(app.department),'payload':app.payload,'threshold':threshold,'route':route,'amount':str(app.amount)}
-  app.status='IN_REVIEW';app.submitted_at=timezone.now()
-  for r in route:
-   ApprovalNode.objects.create(application=app,order=r['order'],name=r['name'],assignee_id=r['user_id'],status='PENDING' if r['order']==1 else 'WAITING')
- elif action=='withdraw':
-  if app.status!='IN_REVIEW': raise BusinessError('当前申请不可撤回。',409)
-  app.status='WITHDRAWN'
- elif action in ['approve','reject']:
-  if not user.is_active or not user.confirmed: raise BusinessError('当前账号未确认或已停用。',403)
-  if app.status!='IN_REVIEW': raise BusinessError('申请状态已变化。',409)
-  node=app.nodes.select_for_update().filter(status='PENDING').first()
-  if not node or node.id!=node_id: raise BusinessError('该节点已处理或尚未激活。',409)
-  if node.assignee_id!=user.id or app.applicant_id==user.id: raise BusinessError('只能审批分配给自己的当前节点，禁止自审。',403)
-  if action=='reject': require_text(opinion,'驳回原因',3000)
-  node.status='APPROVED' if action=='approve' else 'REJECTED';node.finished_at=timezone.now();node.save()
-  if action=='reject': app.status='REJECTED'
-  else:
-   nxt=app.nodes.filter(status='WAITING').first()
-   if nxt: nxt.status='PENDING';nxt.save()
-   else: app.status='APPROVED'
- else: raise BusinessError('操作无效。')
- # 版本条件更新是额外保护，MySQL行锁负责并发串行化。
- updated=Application.objects.filter(pk=app.pk,version=version,status=previous_status).update(version=F('version')+1,status=app.status,department=app.department,amount=app.amount,payload=app.payload,snapshot=app.snapshot,submitted_at=app.submitted_at,updated_at=timezone.now())
- if updated!=1: raise BusinessError('状态已变化，请刷新。',409)
- app.version+=1
- ApprovalRecord.objects.create(application=app,node=node if action in ['approve','reject'] else None,actor=user,action=action,opinion=opinion,result=app.status,version=app.version)
- if app.status in ['WITHDRAWN','REJECTED']:
-  active=list(app.nodes.filter(status='PENDING'))
-  app.nodes.filter(status__in=['PENDING','WAITING']).update(status='CANCELLED')
-  if action=='withdraw':
-   for n in active: notify(app,n.assignee,'申请已撤回，待办已取消','withdraw-task')
- if app.status=='IN_REVIEW':
-  current=app.nodes.get(status='PENDING');notify(app,current.assignee,'收到新待办：'+app.title,'new-task')
- else: notify(app,app.applicant,app.get_status_display()+'：'+app.title,'result')
- ActionRequest.objects.create(application=app,actor=user,action=action,key=key,digest=digest)
- return app
+def transition(app_id, user, action, version, key, opinion='', node_id=None):
+    # 所有操作先锁同一张申请，再验证版本和处理节点。
+    try:
+        app = Application.objects.select_for_update().get(pk=app_id)
+    except Application.DoesNotExist:
+        raise BusinessError('申请已删除，请刷新列表。', 409)
+    if action not in ('submit', 'withdraw', 'approve', 'reject'):
+        raise BusinessError('操作无效。')
+    if action in ('submit', 'withdraw') and app.applicant_id != user.pk:
+        raise BusinessError('只能操作本人申请。', 403)
+    if not key or not key.strip() or len(key) > 100:
+        raise BusinessError('操作令牌无效，请刷新页面。')
+    try:
+        version = int(version)
+    except (TypeError, ValueError):
+        raise BusinessError('版本号无效。', 409)
+    opinion = optional_text(opinion, '审批意见', 3000)
+    content = [action, str(version), opinion]
+    if action in ('approve', 'reject'):
+        content.append(node_id)
+    digest = hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
+    old = ActionRequest.objects.filter(application=app, actor=user, action=action, key=key).first()
+    if old:
+        if old.digest != digest:
+            raise BusinessError('同一操作令牌不能用于不同内容。', 409)
+        # 每个成功版本只有一条动作记录，后续审批不改变该次结果。
+        return app.records.get(version=version + 1, actor=user, action=action)
+    if version != app.version:
+        raise BusinessError('申请状态已变化，请刷新后操作。', 409)
+
+    previous_status = app.status
+    node = None
+    user = User.objects.select_related('department').get(pk=user.pk)
+    if action == 'submit':
+        submit_draft(app, user)
+    else:
+        current = current_step(app)
+        if action == 'withdraw':
+            app.status = 'WITHDRAWN'
+        else:
+            node = current
+            decide(app, node, user, action, node_id, opinion)
+
+    if app.status in ('WITHDRAWN', 'REJECTED'):
+        app.nodes.filter(status__in=['PENDING', 'WAITING']).update(
+            status='CANCELLED', finished_at=timezone.now())
+    changes = {'status': app.status, 'version': F('version') + 1, 'updated_at': timezone.now()}
+    if action == 'submit':
+        changes.update(department=app.department, amount=app.amount, payload=app.payload,
+                       snapshot=app.snapshot, submitted_at=app.submitted_at)
+    updated = Application.objects.filter(pk=app.pk, version=version, status=previous_status).update(**changes)
+    if updated != 1:
+        raise BusinessError('申请状态已变化，请刷新后操作。', 409)
+    app.version += 1
+    record = ApprovalRecord.objects.create(application=app, node=node, actor=user, action=action,
+                                            opinion=opinion, result=app.status, version=app.version)
+    if action == 'withdraw':
+        notify(app, current.assignee, '申请已撤回，待办已取消：' + app.title, 'withdraw-task')
+    if app.status == 'IN_REVIEW':
+        pending = current_step(app)
+        notify(app, pending.assignee, '收到新待办：' + app.title, 'new-task')
+    else:
+        notify(app, app.applicant, app.status_label + '：' + app.title, 'result')
+    ActionRequest.objects.create(application=app, actor=user, action=action, key=key, digest=digest)
+    return record

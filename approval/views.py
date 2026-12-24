@@ -123,28 +123,45 @@ def edit(request,pk):
  return render(request,'edit.html',{'app':app,'related_options':Application.objects.filter(applicant=request.user,status='APPROVED',kind__in=['purchase','travel']),'categories':ExpenseItem.CATEGORIES},status=status)
 
 @login_required
-def detail(request,pk):
- app=get_object_or_404(visible_applications(request.user),pk=pk)
- current=app.nodes.filter(status='PENDING').select_related('assignee').first()
- source=app.source if app.source_id and visible_applications(request.user).filter(pk=app.source_id).exists() else None
- related=app.related if app.related_id and visible_applications(request.user).filter(pk=app.related_id).exists() else None
- return render(request,'detail.html',{**business_preview(app),'app':app,'current':current,'can_approve':bool(current and current.assignee_id==request.user.id and app.applicant_id!=request.user.id),'action_key':uuid.uuid4().hex,'source':source,'related':related,'records':app.records.select_related('actor','node'),'attachments':app.attachments.select_related('uploader')})
+def detail(request, pk, *, error='', opinion='', status=200):
+    app = get_object_or_404(visible_applications(request.user), pk=pk)
+    current = app.nodes.filter(status='PENDING').first()
+    can_approve = (app.status == 'IN_REVIEW' and current and request.user.confirmed
+                   and current.assignee_id == request.user.pk and app.applicant_id != request.user.pk)
+    visible = visible_applications(request.user)
+    source = visible.filter(pk=app.source_id).first() if app.source_id else None
+    related = visible.filter(pk=app.related_id).first() if app.related_id else None
+    return render(request, 'detail.html', {
+        **business_preview(app), 'app': app, 'current': current, 'can_approve': bool(can_approve),
+        'action_key': uuid.uuid4().hex, 'source': source, 'related': related,
+        'records': app.records.select_related('node__application').order_by('version'),
+        'attachments': app.attachments.select_related('uploader'),
+        'action_error': error, 'previous_opinion': opinion,
+    }, status=status)
+
 
 @login_required
 @require_POST
-def action(request,pk,action):
- get_object_or_404(visible_applications(request.user),pk=pk)
- try:
-  node_id=request.POST.get('node')
-  node_id=int(node_id) if node_id else None
-  transition(pk,request.user,action,request.POST.get('version'),request.POST.get('action_key',''),request.POST.get('opinion','').strip(),node_id)
- except (ValueError,TypeError): return HttpResponse('节点编号无效。',status=400)
- except BusinessError as e:
-  messages.error(request,e.message)
-  return render(request,'error.html',{'error':e.message,'back':f'/applications/{pk}/'},status=e.status)
- except IntegrityError:
-  return render(request,'error.html',{'error':'操作已处理，请刷新状态。','back':f'/applications/{pk}/'},status=409)
- messages.success(request,'操作成功。');return redirect('detail',pk=pk)
+def action(request, pk, action):
+    get_object_or_404(visible_applications(request.user), pk=pk)
+    opinion = request.POST.get('opinion', '').strip()
+    key = request.POST.get('action_key') or request.headers.get('X-Action-Key', '')
+    try:
+        node = request.POST.get('node')
+        if node and (not node.isascii() or not node.isdigit() or len(node) > 19):
+            raise BusinessError('节点编号无效。')
+        result = transition(pk, request.user, action, request.POST.get('version'), key,
+                            opinion, int(node) if node else None)
+    except (BusinessError, IntegrityError) as exc:
+        if isinstance(exc, IntegrityError):
+            exc = BusinessError('数据冲突，请核对最新状态。', 409)
+        if exc.status in (403, 409):
+            Audit.objects.create(actor=request.user, action='审批操作未执行', target=str(pk),
+                                 detail={'action': action, 'status': exc.status, 'reason': exc.message})
+        return detail(request, pk, error=exc.message, opinion=opinion, status=exc.status)
+    messages.success(request, f'{result.action_label}操作成功，处理结果为{result.result_label}。')
+    return redirect('detail', pk=pk)
+
 
 @login_required
 @require_POST
@@ -168,7 +185,8 @@ def delete_application(request,pk):
 @login_required
 def tasks(request,done=False):
  qs=ApprovalNode.objects.filter(assignee=request.user,status__in=['APPROVED','REJECTED'] if done else ['PENDING']).select_related('application','application__applicant')
- page=Paginator(qs.order_by('-application__submitted_at'),20).get_page(request.GET.get('page'))
+ if not done: qs=qs.filter(application__status='IN_REVIEW')
+ page=Paginator(qs.order_by('-finished_at' if done else '-application__submitted_at','-id'),20).get_page(request.GET.get('page'))
  return render(request,'tasks.html',{'page':page,'done':done})
 
 @login_required
@@ -221,20 +239,32 @@ def delete_file(request,pk):
 
 @login_required
 def notifications(request):
- if request.method=='POST':
-  qs=Notification.objects.filter(recipient=request.user)
-  if request.POST.get('id'): qs=qs.filter(id=request.POST['id'])
-  qs.filter(read_at__isnull=True).update(read_at=timezone.now())
-  return redirect('notifications')
- return render(request,'notifications.html',{'page':Paginator(Notification.objects.filter(recipient=request.user),20).get_page(request.GET.get('page'))})
+    qs = Notification.objects.filter(recipient=request.user)
+    if request.method == 'POST':
+        if request.POST.get('scope') != 'all':
+            value = request.POST.get('id', '')
+            if not value.isascii() or not value.isdigit() or len(value) > 19 or not 0 < int(value) < 2**63:
+                return HttpResponse('通知编号无效。', status=400)
+            qs = qs.filter(pk=int(value))
+        qs.filter(read_at__isnull=True).update(read_at=timezone.now())
+        return redirect('notifications')
+    return render(request, 'notifications.html', {'page': Paginator(qs, 20).get_page(request.GET.get('page'))})
+
 
 @login_required
 def poll(request):
- try: after=max(0,int(request.GET.get('after',0)))
- except ValueError: return JsonResponse({'error':'游标无效。'},status=400)
- qs=Notification.objects.filter(recipient=request.user)
- rows=list(qs.filter(id__gt=after).order_by('id').values('id','title','application_id')[:50])
- return JsonResponse({'unread':qs.filter(read_at__isnull=True).count(),'rows':rows,'cursor':rows[-1]['id'] if rows else after})
+    try:
+        after = int(request.GET.get('after', 0))
+        if not 0 <= after < 2**63:
+            raise ValueError
+    except ValueError:
+        return JsonResponse({'error': '游标无效。'}, status=400)
+    qs = Notification.objects.filter(recipient=request.user)
+    newer = qs.filter(id__gt=after) if after else qs
+    rows = list(newer.order_by('id').values('id', 'title', 'application_id')[:50])
+    return JsonResponse({'unread': qs.filter(read_at__isnull=True).count(), 'rows': rows,
+                         'cursor': rows[-1]['id'] if rows else after, 'user_id': request.user.pk})
+
 
 @login_required
 def statistics(request):

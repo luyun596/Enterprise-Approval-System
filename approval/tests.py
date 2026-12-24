@@ -140,7 +140,8 @@ class BusinessTests(Fixtures,TestCase):
   return self.client.post(f'/applications/{a.id}/upload/',{'file':SimpleUploadedFile(name,content,content_type='application/pdf')})
  def test_upload_and_protected_preview(self):
   a=self.app();r=self.upload_pdf(a);self.assertEqual(r.status_code,200);pk=r.json()['id']
-  response=self.client.get(f'/attachments/{pk}/preview/');self.assertEqual(response.status_code,200);response.close()
+  response=self.client.get(f'/attachments/{pk}/preview/');self.assertEqual(response.status_code,200)
+  self.assertEqual(b''.join(response.streaming_content),b'%PDF-1.4 Test receipt')
   self.client.force_login(self.market);self.assertEqual(self.client.get(f'/attachments/{pk}/download/').status_code,404)
  def test_masquerading_file_rejected(self):
   a=self.app();self.assertEqual(self.upload_pdf(a,content=b'not a pdf').status_code,400);self.assertEqual(self.upload_pdf(a,name='virus.exe').status_code,400)

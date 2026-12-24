@@ -64,7 +64,8 @@ elif DB_ENGINE == "sqlite":
     DATABASES = {"default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": os.getenv("SQLITE_PATH", str(BASE_DIR / "db.sqlite3")),
-        "OPTIONS": {"timeout": 20},
+        # SQLite 没有行锁，写事务开始时先取得写锁，避免两个请求同时读到旧版本。
+        "OPTIONS": {"timeout": 20, "transaction_mode": "IMMEDIATE"},
     }}
 else:
     raise ImproperlyConfigured("DB_ENGINE只能为sqlite或mysql。")

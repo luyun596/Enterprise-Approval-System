@@ -64,6 +64,20 @@ class Application(models.Model):
   indexes=[models.Index(fields=['applicant','updated_at']),models.Index(fields=['department','submitted_at']),models.Index(fields=['kind','status'])]
  def __str__(self): return self.number or str(self.pk)
 
+ @property
+ def applicant_name(self):
+  return self.snapshot.get('applicant') or str(self.applicant)
+
+ @property
+ def department_name(self):
+  return self.snapshot.get('department') or str(self.department)
+
+ @property
+ def status_label(self):
+  if self.kind == 'travel':
+   return {'IN_REVIEW':'待审批', 'APPROVED':'已批准'}.get(self.status, self.get_status_display())
+  return self.get_status_display()
+
 class PurchaseItem(models.Model):
  application=models.ForeignKey(Application,on_delete=models.CASCADE,related_name='purchase_items')
  name=models.CharField(max_length=120)
@@ -116,6 +130,18 @@ class ApprovalNode(models.Model):
   ordering=['order']
   constraints=[models.UniqueConstraint(fields=['application','order'],name='unique_node_order')]
 
+ @property
+ def assignee_name(self):
+  for step in self.application.snapshot.get('route', []):
+   if step['order'] == self.order and step['user_id'] == self.assignee_id:
+    return step['name_snapshot']
+  return str(self.assignee)
+
+ @property
+ def status_label(self):
+  return {'WAITING':'未轮到', 'PENDING':'待处理', 'APPROVED':'已批准',
+          'REJECTED':'已驳回', 'CANCELLED':'已取消'}.get(self.status, self.status)
+
 class ApprovalRecord(models.Model):
  application=models.ForeignKey(Application,on_delete=models.PROTECT,related_name='records')
  node=models.OneToOneField(ApprovalNode,on_delete=models.PROTECT,null=True,blank=True)
@@ -126,6 +152,20 @@ class ApprovalRecord(models.Model):
  version=models.PositiveIntegerField()
  created_at=models.DateTimeField(auto_now_add=True)
  class Meta: ordering=['created_at','id']
+
+ @property
+ def actor_name(self):
+  if self.node_id:
+   return self.node.assignee_name
+  return self.application.applicant_name
+
+ @property
+ def action_label(self):
+  return {'submit':'提交', 'approve':'批准', 'reject':'驳回', 'withdraw':'撤回'}.get(self.action, self.action)
+
+ @property
+ def result_label(self):
+  return dict(Application.STATES).get(self.result, self.result)
 
 class ActionRequest(models.Model):
  application=models.ForeignKey(Application,on_delete=models.CASCADE)
