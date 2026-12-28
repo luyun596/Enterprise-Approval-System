@@ -20,6 +20,7 @@ INSTALLED_APPS = [
     "django.contrib.messages",
     "django.contrib.staticfiles",
     "approval",
+    "workflow",
 ]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",

@@ -1,4 +1,6 @@
 import io
+import tempfile
+from django.core.files.base import ContentFile
 import json
 import os
 from decimal import Decimal
@@ -23,6 +25,9 @@ class BusinessFormTests(Fixtures, TestCase):
             setattr(cls, attr, User.objects.get(username=username))
 
     def setUp(self):
+        media = tempfile.TemporaryDirectory()
+        self.addCleanup(media.cleanup)
+        self.enterContext(override_settings(MEDIA_ROOT=media.name))
         self.client.force_login(self.employee)
 
     def save_draft(self, app, payload, **values):
@@ -32,9 +37,8 @@ class BusinessFormTests(Fixtures, TestCase):
         return self.client.post(f'/applications/{app.pk}/edit/', post)
 
     def attachment(self, app, mime='application/pdf', digest='a'):
-        # 只测关联规则，不写入真实文件。
         return Attachment.objects.create(
-            application=app, uploader=app.applicant, file='test/receipt',
+            application=app, uploader=app.applicant, file=ContentFile(digest.encode() * 10, name='receipt'),
             original_name='测试票据', mime=mime, size=10, sha256=digest * 64)
 
     def assert_submit_error(self, app, message=None):

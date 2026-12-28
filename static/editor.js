@@ -62,31 +62,32 @@ if (form) {
   function read(container) {
     const out = {};
     for (const input of container.querySelectorAll('[data-key]')) {
-      out[input.dataset.key] = ['checkbox','radio'].includes(input.type) ? input.checked
-        : input.multiple ? [...input.selectedOptions].map(o => Number(o.value)) : input.value;
+      out[input.dataset.key] = ['checkbox','radio'].includes(input.type) ? input.checked : input.value;
     }
+    const choices = container.querySelector('.file-choices');
+    if (choices) out.files = selectedFiles(choices);
     return out;
   }
 
-  function refreshSelect(select) {
-    const selected = new Set(JSON.parse(select.dataset.values || '[]').map(Number));
-    select.replaceChildren();
+  function selectedFiles(box) {
+    return [...box.querySelectorAll('input:checked')].map(input => Number(input.value));
+  }
+
+  function renderChoices(box, values) {
+    box.replaceChildren(el('legend', {textContent:kind === 'purchase' ? '报价附件（可多选）' : '本行票据（可多选）'}));
+    if (!files.length) box.append(el('small', {textContent:'请先在附件管理中上传文件。'}));
     for (const f of files) {
-      select.append(el('option', {value:f.id, textContent:f.name, selected:selected.has(f.id)}));
+      const label = el('label', {className:'text-break'});
+      const input = el('input', {type:'checkbox', value:f.id, checked:values.includes(f.id)});
+      label.append(input, ' ' + f.name);
+      box.append(label);
     }
-    select.onchange = () => {
-      select.dataset.values = JSON.stringify([...select.selectedOptions].map(o => Number(o.value)));
-    };
   }
 
   function chooseFiles(parent, values = []) {
-    const label = el('label', {textContent:'关联票据 / 报价附件（按住 Ctrl 可多选）'});
-    const select = el('select', {multiple:true});
-    select.dataset.key = 'files';
-    select.dataset.values = JSON.stringify(values);
-    label.append(select);
-    parent.append(label);
-    refreshSelect(select);
+    const box = el('fieldset', {className:'file-choices full'});
+    parent.append(box);
+    renderChoices(box, values);
   }
 
   function addRow(type, value = {}) {
@@ -202,65 +203,98 @@ if (form) {
     document.getElementById('add-quote').onclick = () => { addRow('quote'); dirty = true; updateSummary(); };
   }
 
+  const uploadInput = document.getElementById('upload-file');
+  const uploadStatus = document.getElementById('upload-status');
+  const retryList = document.getElementById('retry-list');
+  const version = form.elements.version;
+
+  function setBusy(busy) {
+    uploading = busy;
+    uploadInput.disabled = busy;
+    for (const button of form.querySelectorAll('.save-bar button, #file-bank button, #retry-list button')) {
+      button.disabled = busy;
+    }
+  }
+
+  async function changeFile(url, file) {
+    const body = new FormData();
+    if (file) body.append('file', file);
+    body.append('version', version.value);
+    const response = await fetch(url, {
+      method:'POST', headers:{'X-CSRFToken':form.elements.csrfmiddlewaretoken.value}, body
+    });
+    if (response.redirected) throw Error('请重新登录后再操作。');
+    if (!response.headers.get('content-type')?.includes('application/json')) {
+      throw Error('操作未完成，请刷新页面并确认申请状态。');
+    }
+    const result = await response.json();
+    if (!response.ok) throw Error(result.error);
+    version.value = result.version;
+    return result;
+  }
+
   function showFiles() {
     const ul = document.getElementById('file-bank');
     ul.replaceChildren();
+    const bytes = files.reduce((n, f) => n + f.size, 0);
+    document.getElementById('file-quota').textContent =
+      '已上传 ' + files.length + ' / 20 个文件，共 ' + (bytes / 1048576).toFixed(2) + ' / 50 MiB';
     for (const f of files) {
-      const li = el('li');
+      const li = el('li', {className:'text-break'});
       li.append(el('a', {textContent:f.name, href:'/attachments/'+f.id+'/preview/', target:'_blank', rel:'noopener'}));
-      const button = el('button', {type:'button', className:'btn btn-sm btn-link text-danger', textContent:'删除附件'});
+      li.append(el('a', {textContent:'下载', className:'ms-3', href:'/attachments/'+f.id+'/download/'}));
+      const button = el('button', {type:'button', disabled:uploading, className:'btn btn-sm btn-link text-danger', textContent:'删除附件'});
       button.onclick = async () => {
-        if (!confirm('确认删除草稿附件？')) return;
+        if (!confirm('删除附件将同时解除明细关联，确认删除？')) return;
+        setBusy(true);
         try {
-          const response = await fetch('/attachments/'+f.id+'/delete/', {
-            method:'POST', headers:{'X-CSRFToken':form.querySelector('[name=csrfmiddlewaretoken]').value}
-          });
-          if (!response.ok) throw Error('删除失败，状态可能已变化。');
+          await changeFile('/attachments/'+f.id+'/delete/');
           files = files.filter(x => x.id !== f.id);
           showFiles();
-          for (const s of form.querySelectorAll('select[multiple]')) refreshSelect(s);
-          dirty = true;
-        } catch (e) { alert(e.message); }
+          uploadStatus.textContent = '已删除附件。';
+        } catch (error) {
+          uploadStatus.textContent = '删除失败，' + error.message;
+        } finally {
+          setBusy(false);
+        }
       };
       li.append(button);
       ul.append(li);
     }
+    for (const box of form.querySelectorAll('.file-choices')) renderChoices(box, selectedFiles(box));
   }
 
-  document.getElementById('upload-file').onchange = async event => {
-    const status = document.getElementById('upload-status');
-    const input = event.target;
-    uploading = true;
-    input.disabled = true;
-    form.querySelectorAll('.save-bar button').forEach(b => b.disabled = true);
-    try {
-      for (const file of input.files) {
-        status.textContent = '正在上传 ' + file.name;
-        const fd = new FormData();
-        fd.append('file',file);
-        const response = await fetch(form.dataset.upload, {
-          method:'POST', headers:{'X-CSRFToken':form.querySelector('[name=csrfmiddlewaretoken]').value}, body:fd
-        });
-        const result = await response.json();
-        if (!response.ok) throw Error(result.error || '上传失败');
+  async function uploadFiles(batch) {
+    setBusy(true);
+    let failed = 0;
+    for (const file of batch) {
+      uploadStatus.textContent = '正在上传 ' + file.name;
+      try {
+        const result = await changeFile(form.dataset.upload, file);
         files.push(result);
         showFiles();
-        for (const s of form.querySelectorAll('select[multiple]')) refreshSelect(s);
-        status.textContent = '上传完成，请在对应明细中选择附件。';
-        dirty = true;
+      } catch (error) {
+        failed++;
+        const item = el('li', {className:'text-danger text-break', textContent:file.name + '：' + error.message});
+        const retry = el('button', {type:'button', disabled:true, className:'btn btn-sm btn-link', textContent:'重试'});
+        retry.onclick = () => { item.remove(); uploadFiles([file]); };
+        item.append(retry);
+        retryList.append(item);
       }
-    } catch (e) {
-      status.textContent = '上传未完成：' + e.message;
-    } finally {
-      input.value = '';
-      input.disabled = false;
-      uploading = false;
-      form.querySelectorAll('.save-bar button').forEach(b => b.disabled = false);
     }
+    uploadStatus.textContent = '本次上传成功 ' + (batch.length - failed) + ' 个，失败 ' + failed + ' 个。';
+    if (kind !== 'travel' && batch.length > failed) uploadStatus.textContent += '请在相应明细中勾选附件。';
+    setBusy(false);
+  }
+
+  uploadInput.onchange = () => {
+    const batch = [...uploadInput.files];
+    uploadInput.value = '';
+    if (batch.length) uploadFiles(batch);
   };
 
-  form.addEventListener('input', () => { dirty = true; updateSummary(); });
-  form.addEventListener('change', () => { dirty = true; updateSummary(); });
+  form.addEventListener('input', event => { if (event.target !== uploadInput) dirty = true; updateSummary(); });
+  form.addEventListener('change', event => { if (event.target !== uploadInput) dirty = true; updateSummary(); });
   form.addEventListener('submit', event => {
     if (uploading) {
       event.preventDefault();

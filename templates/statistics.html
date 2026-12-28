@@ -1,1 +1,41 @@
-{% extends 'base.html' %}{% block content %}<h1>申请统计</h1><p class="text-secondary">统计本人、分配给本人及被明确授权的数据；按提交时间筛选，不包含草稿。</p><section class="panel mb-4"><form class="filters"><label>提交起日<input type="date" name="start" value="{{ request.GET.start }}"></label><label>提交止日<input type="date" name="end" value="{{ request.GET.end }}"></label><button class="btn btn-primary">统计</button></form></section><div class="two-col"><section class="panel"><h2>状态分布 <small>共{{ total }}张</small></h2>{% for s in states %}<div class="chart-row"><span>{{ s.label }} · {{ s.count }}</span><div class="progress" role="img" aria-label="{{ s.label }} {{ s.count }}张"><div class="progress-bar" style="width:{{ s.width }}%"></div></div></div>{% endfor %}</section><section class="panel"><h2>审批通过金额</h2>{% for x in amounts %}<div class="list-row"><span>{{ x.name }}</span><strong>¥{{ x.amount|floatformat:2 }}</strong></div>{% endfor %}<p class="text-secondary mt-3">采购预计额、差旅预算、报销费用分别统计，避免重复计为实际支出。驳回和撤回金额不计入。</p></section></div>{% endblock %}
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-heading">
+  <h1>申请统计</h1>
+  {% if total %}<a class="btn btn-outline-primary" href="{% url 'applications' %}{% querystring submitted='1' page=None page_size=None sort=None %}">查看这 {{ total }} 张申请</a>{% endif %}
+</div>
+<section class="panel mb-4">
+  {% include '_filters.html' %}
+  <p class="text-secondary mb-0">按北京时间统计提交日期，包含起止两天。草稿不计入统计，部门以提交时的记录为准。</p>
+</section>
+{% if not form.errors %}
+  {% if not total %}<p class="panel empty">当前条件下没有已提交的申请。</p>{% endif %}
+  <div class="two-col">
+    <section class="panel">
+      <h2>状态分布 <small>共 {{ total }} 张</small></h2>
+      {% for s in states %}
+        <div class="chart-row">
+          <span>{{ s.label }} · {{ s.count }} 张</span>
+          <div class="progress" role="img" aria-label="{{ s.label }} {{ s.count }}张">
+            <div class="progress-bar" style="width:{{ s.width }}%"></div>
+          </div>
+        </div>
+      {% endfor %}
+    </section>
+    <section class="panel">
+      <h2>业务数量与通过金额</h2>
+      <div class="table-responsive">
+        <table class="table">
+          <thead><tr><th>业务类型</th><th>申请数</th><th>通过数</th><th>通过金额</th></tr></thead>
+          <tbody>
+            {% for x in amounts %}
+              <tr><td>{{ x.name }}</td><td>{{ x.count }}</td><td>{{ x.approved }}</td><td>{% if x.kind == 'custom' %}—{% else %}¥{{ x.amount|floatformat:2 }}{% endif %}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="text-secondary mb-0">金额只计入已通过的申请。采购按预计额、差旅按预算、报销按费用合计分别统计。自定义审批只统计数量。</p>
+    </section>
+  </div>
+{% endif %}
+{% endblock %}

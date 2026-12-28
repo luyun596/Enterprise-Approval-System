@@ -41,7 +41,7 @@ class SystemSetting(models.Model):
  value=models.CharField(max_length=100)
 
 class Application(models.Model):
- TYPES=[('purchase','采购审批'),('travel','差旅申请'),('reimbursement','报销审批')]
+ TYPES=[('purchase','采购审批'),('travel','差旅申请'),('reimbursement','报销审批'),('custom','自定义审批')]
  STATES=[('DRAFT','草稿'),('IN_REVIEW','审批中'),('APPROVED','已通过'),('REJECTED','已驳回'),('WITHDRAWN','已撤回')]
  kind=models.CharField(max_length=20,choices=TYPES)
  title=models.CharField(max_length=160,blank=True)

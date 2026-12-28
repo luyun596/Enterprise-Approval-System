@@ -1,8 +1,5 @@
-import hashlib, json, uuid
-from datetime import datetime, timedelta
-from pathlib import Path
+import json, uuid
 from decimal import Decimal
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import login
 from django.contrib.auth.decorators import login_required
@@ -10,18 +7,19 @@ from django.contrib.auth.forms import PasswordChangeForm
 from django.contrib.auth import update_session_auth_hash
 from django.core.paginator import Paginator
 from django.db import transaction, IntegrityError
-from django.db.models import Q, Sum, Count, Max
-from django.http import JsonResponse, FileResponse, HttpResponse
+from django.db.models import Q, Sum, Count
+from django.http import JsonResponse, HttpResponse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.utils import timezone
 from django.views.decorators.http import require_POST
-from PIL import Image
+from .queries import SearchForm
 from .models import *
 from .forms import (RegisterForm, ProfileForm, UserAccessForm, DepartmentForm,
                     DepartmentStateForm, AssignmentForm, GrantForm)
 from .permissions import manager_required, can_apply
 from .services import (visible_applications, transition, BusinessError, money,
-                       clean_payload, business_preview)
+                       clean_payload, business_preview, check_file_references)
+from workflow import views as workflow_views
 
 def register(request):
  if request.user.is_authenticated: return redirect('dashboard')
@@ -59,30 +57,16 @@ def dashboard(request):
  tasks=ApprovalNode.objects.filter(assignee=request.user,status='PENDING',application__status='IN_REVIEW').select_related('application')
  return render(request,'dashboard.html',{'counts':counts,'tasks':tasks[:5],'task_count':tasks.count(),'recent':mine[:5]})
 
-def filter_applications(qs,params):
- for key,field in [('kind','kind'),('status','status')]:
-  if params.get(key): qs=qs.filter(**{field:params[key]})
- if params.get('q'): qs=qs.filter(Q(title__icontains=params['q'])|Q(number__icontains=params['q']))
- for key,op in [('start','gte'),('end','lt')]:
-  if params.get(key):
-   try:
-    dt=datetime.strptime(params[key],'%Y-%m-%d')
-    if key=='end': dt+=timedelta(days=1)
-    qs=qs.filter(**{'submitted_at__'+op:timezone.make_aware(dt)})
-   except ValueError: raise BusinessError('筛选日期无效。')
- return qs
-
 @login_required
 def applications(request):
- qs=visible_applications(request.user) if request.GET.get('scope')=='authorized' else Application.objects.filter(applicant=request.user)
- try: qs=filter_applications(qs,request.GET)
- except BusinessError as e: messages.error(request,e.message);qs=qs.none()
- page=Paginator(qs.select_related('applicant','department'),20).get_page(request.GET.get('page'))
- query=request.GET.copy();query.pop('page',None)
- return render(request,'applications.html',{'page':page,'types':Application.TYPES,'states':Application.STATES,'query':query.urlencode()})
+    form = SearchForm(request.GET, request.user, 'list')
+    qs = form.results().select_related('applicant', 'department')
+    return render(request, 'applications.html', {'form': form, 'page': form.paginate(qs)})
+
 
 @login_required
 def create(request,kind):
+ if kind=='custom': return redirect('workflow_available')
  if kind not in dict(Application.TYPES): return HttpResponse('业务不存在。',status=404)
  if not can_apply(request.user):
   messages.error(request,'请先由管理员确认部门；所属部门必须为启用状态。');return redirect('dashboard')
@@ -97,6 +81,7 @@ def create(request,kind):
 def edit(request,pk):
  app=get_object_or_404(Application,pk=pk,applicant=request.user)
  if app.status!='DRAFT': return HttpResponse('只能编辑草稿。',status=409)
+ if app.kind=='custom': return workflow_views.edit(request,app)
  status=200
  if request.method=='POST':
   try:
@@ -110,6 +95,7 @@ def edit(request,pk):
    with transaction.atomic():
     locked=Application.objects.select_for_update().get(pk=app.pk)
     if locked.status!='DRAFT' or str(locked.version)!=request.POST.get('version'): raise BusinessError('草稿已变化，请刷新。',409)
+    check_file_references(locked, payload)
     locked.payload=payload;locked.title=title;locked.note=note;locked.related=related;locked.version+=1;locked.save()
    messages.success(request,'草稿已保存。');return redirect('detail' if request.POST.get('next')=='detail' else 'edit',pk=app.id)
   except (ValueError,TypeError): messages.error(request,'表单数据无效。');status=400
@@ -168,6 +154,7 @@ def action(request, pk, action):
 def copy_application(request,pk):
  old=get_object_or_404(Application,pk=pk,applicant=request.user,status__in=['REJECTED','WITHDRAWN'])
  if not can_apply(request.user): return HttpResponse('部门未确认或所属部门已停用。',status=403)
+ if old.kind=='custom': return workflow_views.new_draft(request,old.custom.version.template_id,old)
  payload=json.loads(json.dumps(old.payload))
  for row in payload.get('items',[])+payload.get('quotes',[]): row['files']=[]
  app=Application.objects.create(kind=old.kind,title=old.title,note=old.note,payload=payload,applicant=request.user,department=request.user.department,source=old,related=old.related)
@@ -183,59 +170,17 @@ def delete_application(request,pk):
  messages.success(request,'草稿已删除。');return redirect('applications')
 
 @login_required
-def tasks(request,done=False):
- qs=ApprovalNode.objects.filter(assignee=request.user,status__in=['APPROVED','REJECTED'] if done else ['PENDING']).select_related('application','application__applicant')
- if not done: qs=qs.filter(application__status='IN_REVIEW')
- page=Paginator(qs.order_by('-finished_at' if done else '-application__submitted_at','-id'),20).get_page(request.GET.get('page'))
- return render(request,'tasks.html',{'page':page,'done':done})
+def tasks(request, done=False):
+    form = SearchForm(request.GET, request.user, 'tasks')
+    applications = form.results().order_by().values('pk')
+    qs = ApprovalNode.objects.filter(assignee=request.user, application_id__in=applications)
+    if done:
+        qs = qs.filter(status__in=['APPROVED', 'REJECTED']).order_by('-finished_at', '-id')
+    else:
+        qs = qs.filter(status='PENDING', application__status='IN_REVIEW').order_by('-application__submitted_at', '-id')
+    page = form.paginate(qs.select_related('application__applicant'))
+    return render(request, 'tasks.html', {'page': page, 'done': done, 'form': form})
 
-@login_required
-@require_POST
-def upload(request,pk):
- app=get_object_or_404(Application,pk=pk,applicant=request.user,status='DRAFT')
- f=request.FILES.get('file')
- if not f or f.size>10*1024*1024: return JsonResponse({'error':'文件不能为空，单文件最多10MiB。'},status=400)
- suffix=Path(f.name).suffix.lower();head=f.read(8);f.seek(0)
- try:
-  if suffix in ['.jpg','.jpeg','.png']:
-   image=Image.open(f);image.verify();f.seek(0)
-   if (suffix=='.png' and image.format!='PNG') or (suffix in ['.jpg','.jpeg'] and image.format!='JPEG'): raise ValueError()
-   mime='image/png' if suffix=='.png' else 'image/jpeg'
-  elif suffix=='.pdf' and head.startswith(b'%PDF-'): mime='application/pdf'
-  else: raise ValueError()
- except Exception: return JsonResponse({'error':'只接受内容真实的JPEG、PNG、PDF。'},status=400)
- digest=hashlib.sha256()
- for chunk in f.chunks(): digest.update(chunk)
- f.seek(0)
- with transaction.atomic():
-  app=Application.objects.select_for_update().get(pk=pk)
-  if app.status!='DRAFT': return JsonResponse({'error':'状态已变化。'},status=409)
-  total=app.attachments.aggregate(total=Sum('size'))['total'] or 0
-  if app.attachments.count()>=20 or total+f.size>50*1024*1024: return JsonResponse({'error':'每申请最多20个文件，合计50MiB。'},status=400)
-  original=Path(f.name.replace('\\','/')).name[:255]
-  f.name=uuid.uuid4().hex+suffix
-  a=Attachment.objects.create(application=app,uploader=request.user,file=f,original_name=original,mime=mime,size=f.size,sha256=digest.hexdigest())
- return JsonResponse({'id':a.id,'name':a.original_name})
-
-@login_required
-def download(request,pk,preview=False):
- a=get_object_or_404(Attachment,pk=pk)
- if not visible_applications(request.user).filter(pk=a.application_id).exists(): return HttpResponse('附件不存在。',status=404)
- try: response=FileResponse(a.file.open('rb'),as_attachment=not preview,filename=a.original_name,content_type=a.mime)
- except FileNotFoundError: return HttpResponse('文件已丢失，请联系管理员恢复备份。',status=404)
- response['X-Content-Type-Options']='nosniff';response['Cache-Control']='private, no-store'
- return response
-
-@login_required
-@require_POST
-def delete_file(request,pk):
- with transaction.atomic():
-  a=get_object_or_404(Attachment,pk=pk,application__applicant=request.user)
-  app=Application.objects.select_for_update().get(pk=a.application_id)
-  if app.status!='DRAFT': return HttpResponse('提交后不能删除附件。',status=409)
-  # 文件引用随草稿保存校验，物理文件由清理命令处理。
-  a.delete()
- return redirect('edit',pk=app.id)
 
 @login_required
 def notifications(request):
@@ -268,14 +213,29 @@ def poll(request):
 
 @login_required
 def statistics(request):
- qs=visible_applications(request.user).exclude(status='DRAFT')
- try: qs=filter_applications(qs,request.GET)
- except BusinessError as e: messages.error(request,e.message);qs=qs.none()
- total=qs.count();states=[]
- for state,label in Application.STATES[1:]:
-  count=qs.filter(status=state).count();states.append({'label':label,'count':count,'width':int(100*count/total) if total else 0})
- amounts=[{'name':label,'amount':qs.filter(kind=kind,status='APPROVED').aggregate(value=Sum('amount'))['value'] or Decimal(0)} for kind,label in Application.TYPES]
- return render(request,'statistics.html',{'total':total,'states':states,'amounts':amounts})
+    form = SearchForm(request.GET, request.user, 'stats')
+    qs = form.results().order_by()
+    counts = dict(qs.values_list('status').annotate(count=Count('id')))
+    total = sum(counts.values())
+    states = []
+    for state, label in Application.STATES[1:]:
+        count = counts.get(state, 0)
+        states.append({'label': label, 'count': count, 'width': round(100 * count / total) if total else 0})
+    groups = qs.values('kind').annotate(
+        count=Count('id'), approved=Count('id', filter=Q(status='APPROVED')),
+        amount=Sum('amount', filter=Q(status='APPROVED')))
+    by_kind = {row['kind']: row for row in groups}
+    amounts = []
+    for kind, label in Application.TYPES:
+        if kind == 'custom' and kind not in by_kind:
+            continue
+        row = by_kind.get(kind, {})
+        amounts.append({'kind': kind, 'name': label, 'count': row.get('count', 0),
+                        'approved': row.get('approved', 0), 'amount': row.get('amount') or Decimal(0)})
+    return render(request, 'statistics.html', {
+        'form': form, 'total': total, 'states': states, 'amounts': amounts,
+    })
+
 
 def user_access_snapshot(user):
  return {
@@ -378,7 +338,3 @@ def management(request):
   'audits':Audit.objects.select_related('actor')[:30],
   'threshold':SystemSetting.objects.filter(key='threshold').first(),
  },status=status)
-
-@login_required
-def independent_module(request):
- return render(request,'independent.html')

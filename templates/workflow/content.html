@@ -1,0 +1,12 @@
+<div class="form-grid">
+  {% for f in custom_rows %}
+    <div class="text-break {% if f.type == 'textarea' %}full{% endif %}">
+      <small class="text-secondary">{{ f.label }}{% if f.required %} *{% endif %}</small>
+      {% if f.type == 'file' %}
+        <div>{% if f.attachment %}<a href="{% url 'preview' f.attachment.pk %}" target="_blank">{{ f.attachment.original_name }}</a>{% else %}未上传{% endif %}</div>
+      {% else %}
+        <div>{{ f.value|default:"未填写"|linebreaksbr }}</div>
+      {% endif %}
+    </div>
+  {% endfor %}
+</div>

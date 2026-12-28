@@ -1,7 +1,7 @@
-from django.urls import path
+from django.urls import include, path
 from django.contrib.auth import views as auth
 from django.contrib.staticfiles.urls import staticfiles_urlpatterns
-from approval import views as v
+from approval import attachments, views as v
 from approval.forms import LoginForm
 urlpatterns=[
  path('',v.dashboard,name='dashboard'),
@@ -16,13 +16,14 @@ urlpatterns=[
  path('applications/<int:pk>/copy/',v.copy_application,name='copy'),
  path('applications/<int:pk>/delete/',v.delete_application,name='delete'),
  path('applications/<int:pk>/action/<str:action>/',v.action,name='action'),
- path('applications/<int:pk>/upload/',v.upload,name='upload'),
- path('attachments/<int:pk>/download/',v.download,name='download'),
- path('attachments/<int:pk>/preview/',v.download,{'preview':True},name='preview'),
- path('attachments/<int:pk>/delete/',v.delete_file,name='delete_file'),
+ path('applications/<int:pk>/upload/',attachments.upload,name='upload'),
+ path('attachments/<int:pk>/download/',attachments.download,name='download'),
+ path('attachments/<int:pk>/preview/',attachments.download,{'preview':True},name='preview'),
+ path('attachments/<int:pk>/delete/',attachments.delete_file,name='delete_file'),
  path('tasks/',v.tasks,name='tasks'),path('tasks/done/',v.tasks,{'done':True},name='done'),
  path('notifications/',v.notifications,name='notifications'),path('notifications/poll/',v.poll,name='poll'),
  path('statistics/',v.statistics,name='statistics'),path('manage/',v.management,name='management'),
- path('independent-workflow/',v.independent_module,name='independent'),
+ path('workflow/',include('workflow.urls')),
+ path('independent-workflow/',include(('workflow.urls','workflow'),namespace='legacy_workflow')),
 ]
 urlpatterns+=staticfiles_urlpatterns()

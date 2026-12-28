@@ -1,0 +1,19 @@
+<form class="filters" method="get">
+  {% if form.mode == 'list' and request.GET.submitted == '1' %}
+    <input type="hidden" name="submitted" value="1">
+    <span class="text-secondary">仅已提交申请</span>
+  {% endif %}
+  {% for field in form.visible_fields %}
+    <label>{{ field.label }}{{ field }}</label>
+  {% endfor %}
+  <button class="btn btn-primary">{% if form.mode == 'stats' %}统计{% else %}查询{% endif %}</button>
+  <a href="{{ request.path }}">重置</a>
+</form>
+{% if form.errors %}
+  <div class="alert alert-danger" role="alert">
+    {% for error in form.non_field_errors %}<div>{{ error }}</div>{% endfor %}
+    {% for field in form %}
+      {% for error in field.errors %}<div>{{ field.label|default:"页码" }}：{{ error }}</div>{% endfor %}
+    {% endfor %}
+  </div>
+{% endif %}

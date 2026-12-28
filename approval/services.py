@@ -1,4 +1,4 @@
-"""三类固定业务的校验与顺序审批。每次状态变更在同一事务内完成。"""
+"""业务校验与顺序审批。每次状态变更在同一事务内完成。"""
 import hashlib, json
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -69,7 +69,7 @@ def clean_payload(kind,payload):
     item[flag]=value
    if attachments:
     ids=r.get('files',[])
-    if not isinstance(ids,list) or len(ids)>20 or any(type(i) is not int or i<=0 for i in ids):
+    if not isinstance(ids,list) or len(ids)>20 or any(type(i) is not int or not 0<i<2**63 for i in ids):
      raise BusinessError('附件列表格式错误。')
     item['files']=ids
    result.append(item)
@@ -90,6 +90,9 @@ def travel_days(data):
  return (end.date()-start.date()).days+1
 
 def business_preview(app):
+ if app.kind=='custom':
+  from workflow.services import preview
+  return preview(app)
  # 草稿不写入正式明细表；只计算预览金额，提交时仍会完整校验。
  if app.status!='DRAFT':
   quotes=list(app.quotes.prefetch_related('files'));expenses=list(app.expenses.prefetch_related('receipts'))
@@ -142,11 +145,21 @@ def day(value,label):
  try: return date.fromisoformat(value)
  except (ValueError,TypeError): raise BusinessError(f'{label}须填写有效日期。')
 
+def check_file_references(app, payload):
+    # 草稿可缺少票据，但不能带入其他申请或已删除的附件编号。
+    ids = set()
+    for key in ('items', 'quotes'):
+        for row in payload.get(key, []):
+            ids.update(row.get('files', []))
+    if ids and app.attachments.filter(pk__in=ids, uploader_id=app.applicant_id).count() != len(ids):
+        raise BusinessError('附件已删除或不属于该申请，请重新选择。')
+
+
 def file_ids(app,values,used=None):
  if not isinstance(values,list): raise BusinessError('附件列表格式错误。')
  try: ids=[int(x) for x in values]
  except (ValueError,TypeError): raise BusinessError('附件编号错误。')
- files=list(app.attachments.filter(id__in=ids))
+ files=list(app.attachments.filter(id__in=ids,uploader_id=app.applicant_id))
  if len(files)!=len(ids): raise BusinessError('附件重复、已删除或不属于该申请。')
  if used is not None:
   for f in files:
@@ -265,19 +278,31 @@ def submit_draft(app, user):
     if app.status != 'DRAFT':
         raise BusinessError('只有草稿可以提交。', 409)
     app.department = user.department
-    validate_business(app)
-    route, threshold = resolve_route(app)
-    basis = {'purchase': '采购预计总额', 'travel': '差旅预算', 'reimbursement': '报销合计'}
+    for attachment in app.attachments.all():
+        if attachment.uploader_id != app.applicant_id:
+            raise BusinessError('附件不属于申请人。')
+        if not attachment.file.storage.exists(attachment.file.name):
+            raise BusinessError(f'附件“{attachment.original_name}”不存在，请删除后重新上传。')
+    if app.kind == 'custom':
+        from workflow.services import submission_snapshot
+        business = submission_snapshot(app, user)
+    else:
+        validate_business(app)
+        route, threshold = resolve_route(app)
+        basis = {'purchase': '采购预计总额', 'travel': '差旅预算', 'reimbursement': '报销合计'}
+        business = {
+            'payload': app.payload, 'amount': str(app.amount), 'amount_basis': basis[app.kind],
+            'threshold': threshold, 'comparison': '>=', 'route': route,
+        }
     app.snapshot = {
         'applicant_id': user.pk, 'applicant': str(user),
         'department_id': app.department_id, 'department': str(app.department),
         'title': app.title, 'note': app.note, 'related_id': app.related_id,
-        'payload': app.payload, 'amount': str(app.amount), 'amount_basis': basis[app.kind],
-        'threshold': threshold, 'comparison': '>=', 'route': route,
+        **business,
     }
     app.status = 'IN_REVIEW'
     app.submitted_at = timezone.now()
-    for step in route:
+    for step in app.snapshot['route']:
         app.nodes.create(order=step['order'], name=step['name'], assignee_id=step['user_id'],
                          status='PENDING' if step['order'] == 1 else 'WAITING')
 
@@ -379,4 +404,7 @@ def transition(app_id, user, action, version, key, opinion='', node_id=None):
     else:
         notify(app, app.applicant, app.status_label + '：' + app.title, 'result')
     ActionRequest.objects.create(application=app, actor=user, action=action, key=key, digest=digest)
+    if app.kind == 'custom':
+        Audit.objects.create(actor=user, action='自定义审批' + record.action_label,
+                             target=app.number, detail={'version': app.version, 'status': app.status})
     return record

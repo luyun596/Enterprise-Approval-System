@@ -1,0 +1,85 @@
+{% extends 'base.html' %}
+{% load static %}
+{% block content %}
+<div class="page-heading">
+  <div><p class="eyebrow">自定义审批 · {% if latest %}当前 V{{ latest.number }}，修改后将发布新版本{% else %}尚未发布{% endif %}</p>
+    <h1>{% if template.pk %}编辑模板{% else %}新建模板{% endif %}</h1></div>
+  <a href="{% url 'workflow_templates' %}">返回模板管理</a>
+</div>
+<form method="post" id="designer" class="standard-form">
+  {% csrf_token %}
+  <input type="hidden" name="revision" value="{{ template.revision }}">
+  <input type="hidden" name="fields"><input type="hidden" name="nodes">
+  <section class="panel mb-3">
+    <h2>1 · 基本信息</h2>
+    <label>模板名称<input name="name" maxlength="100" placeholder="例如 员工请假申请" value="{{ config.name }}"></label>
+    <label class="my-3">填写说明<textarea name="description" maxlength="2000">{{ config.description }}</textarea></label>
+    <fieldset class="file-choices"><legend>适用部门（可多选）</legend>
+      <div class="actions">
+        {% for d in departments %}
+          <label><input type="checkbox" name="departments" value="{{ d.id }}" {% if d.pk|stringformat:"s" in config.departments %}checked{% endif %}> {{ d }}</label>
+        {% empty %}请先在系统管理中启用部门。{% endfor %}
+      </div>
+    </fieldset>
+  </section>
+  <section class="panel mb-3">
+    <h2>2 · 表单字段</h2>
+    <p class="text-secondary">标识用英文字母开头，可包含数字和下划线。旧草稿按标识和类型保留原值。</p>
+    <div id="fields"></div>
+    <button class="btn btn-outline-primary" type="button" id="add-field">＋ 添加字段</button>
+  </section>
+  <section class="panel mb-3">
+    <h2>3 · 审批顺序</h2>
+    <p class="text-secondary">至少设置两个节点。员工提交后按从上到下的顺序审批。</p>
+    <div id="nodes"></div>
+    <button class="btn btn-outline-primary" type="button" id="add-node">＋ 添加审批节点</button>
+  </section>
+  <div class="save-bar">
+    <button class="btn btn-outline-primary" name="operation" value="draft">保存草稿</button>
+    <button class="btn btn-primary" name="operation" value="publish">发布{% if latest %}新版本{% else %}模板{% endif %}</button>
+  </div>
+</form>
+<template id="field-template">
+  <div class="editor-row">
+    <div class="page-heading"><h3>字段 <span class="index"></span></h3>
+      <button type="button" class="btn btn-sm btn-outline-danger remove">删除字段</button></div>
+    <div class="form-grid">
+      <label>字段名称<input data-key="label" maxlength="80"></label>
+      <label>字段标识<input data-key="key" maxlength="40" placeholder="例如 start_date"></label>
+      <label>字段类型<select data-key="type">
+        {% for key, name in types %}<option value="{{ key }}">{{ name }}</option>{% endfor %}
+      </select></label>
+      <label class="align-self-center"><input type="checkbox" data-key="required"> 必填</label>
+      <label data-for="text textarea">最多字数<input data-key="limit" maxlength="4" placeholder="默认单行 300，多行 3000"></label>
+      <label data-for="radio" class="full">单选选项（每行一个，至少两项）<textarea data-key="options" maxlength="2000"></textarea></label>
+      <label data-for="number">最小值<input data-key="min" maxlength="20" placeholder="可留空"></label>
+      <label data-for="number">最大值<input data-key="max" maxlength="20" placeholder="可留空"></label>
+      <label data-for="date">不得早于哪个日期<input data-key="after" maxlength="40" placeholder="填另一个日期字段的标识，可留空"></label>
+    </div>
+  </div>
+</template>
+<template id="node-template">
+  <div class="editor-row">
+    <div class="page-heading">
+      <h3>节点 <span class="index"></span></h3>
+      <div class="actions">
+        <button type="button" class="btn btn-sm btn-outline-secondary up">上移</button>
+        <button type="button" class="btn btn-sm btn-outline-secondary down">下移</button>
+        <button type="button" class="btn btn-sm btn-outline-danger remove">删除节点</button>
+      </div>
+    </div>
+    <div class="form-grid">
+      <label>节点名称<input data-key="name" maxlength="80"></label>
+      <label>审批人规则<select data-key="rule">
+        <option value="head">申请人所在部门负责人</option><option value="user">指定用户</option>
+      </select></label>
+      <label data-for="user">选择审批人<select data-key="user">
+        <option value="">请选择</option>
+        {% for p in people %}<option value="{{ p.pk }}">{{ p }}（{{ p.username }}）</option>{% endfor %}
+      </select></label>
+    </div>
+  </div>
+</template>
+{{ config|json_script:"initial-config" }}
+<script src="{% static 'workflow-designer.js' %}"></script>
+{% endblock %}

@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-heading">
+  <h1>{{ template.name }} · 发布记录</h1><a href="{% url 'workflow_templates' %}">返回模板管理</a>
+</div>
+{% for v in rows %}
+<details class="panel" {% if forloop.first %}open{% endif %}>
+  <summary>V{{ v.number }} · {{ v.config.name }} · {{ v.publisher }} 于 {{ v.published_at|date:"Y-m-d H:i" }} 发布</summary>
+  <p class="mt-3 text-break">{{ v.config.description }}</p>
+  <p>适用部门 · {{ v.config.department_names|join:"、" }}</p>
+  <div class="table-responsive">
+    <table class="table">
+      <tr><th>字段名称</th><th>标识</th><th>类型</th><th>必填</th><th>校验及选项</th></tr>
+      {% for f in v.config.fields %}
+        <tr><td>{{ f.label }}</td><td>{{ f.key }}</td><td>{{ f.type_name }}</td><td>{{ f.required|yesno:"是,否" }}</td>
+          <td class="text-break">
+            {% if f.limit %}最多 {{ f.limit }} 字{% endif %}
+            {% if f.min %}最小值 {{ f.min }}{% endif %} {% if f.max %}最大值 {{ f.max }}{% endif %}
+            {% if f.after %}不早于 {{ f.after }}{% endif %}{{ f.options|join:"、" }}
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+  </div>
+  <h3>审批顺序</h3>
+  <ol>{% for n in v.config.nodes %}
+    <li>{{ n.name }} · {% if n.rule == 'head' %}申请人所在部门负责人{% else %}指定用户 {{ n.person }}（编号 {{ n.user }}）{% endif %}</li>
+  {% endfor %}</ol>
+</details>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,23 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-heading">
+  <div><p class="eyebrow">发起申请 · {{ user.department|default:"部门待确认" }}</p><h1>自定义审批</h1></div>
+  <div class="actions">
+    <a href="{% url 'applications' %}?kind=custom">我的自定义申请</a>
+    {% if can_manage %}<a class="btn btn-primary" href="{% url 'workflow_templates' %}">审批模板管理</a>{% endif %}
+  </div>
+</div>
+<div class="two-col">
+  {% for t in rows %}
+    <section class="panel text-break">
+      <div class="page-heading"><h2>{{ t.name }}</h2><span class="status IN_REVIEW">V{{ t.latest.number }}</span></div>
+      <p class="text-secondary">{{ t.description|default:"暂无填写说明"|linebreaksbr }}</p>
+      <form method="post" action="{% url 'workflow_create' t.pk %}">
+        {% csrf_token %}<button class="btn btn-primary">创建草稿</button>
+      </form>
+    </section>
+  {% empty %}
+    <p class="panel empty full">当前部门暂无可用模板，请联系管理员确认部门或发布并启用模板。</p>
+  {% endfor %}
+</div>
+{% endblock %}

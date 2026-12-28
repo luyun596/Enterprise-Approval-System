@@ -1,0 +1,43 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-heading">
+  <div><p class="eyebrow">系统管理 · 自定义审批</p><h1>审批模板管理</h1></div>
+  <div class="actions">
+    <a href="{% url 'workflow_available' %}">员工入口</a>
+    <a class="btn btn-primary" href="{% url 'workflow_new' %}">＋ 新建模板</a>
+  </div>
+</div>
+<section class="panel">
+  <p class="text-secondary">首次发布后请启用模板。修改草稿不会影响线上版本，停用后已有审批仍可继续。</p>
+  {% for t in rows %}
+    {% with latest=t.latest %}
+      <div class="list-row flex-wrap">
+        <div class="text-break">
+          <h3>{{ t.name }}
+            {% if latest %}<span class="status IN_REVIEW">V{{ latest.number }}</span>
+              {% if t.enabled %}<span class="status APPROVED">已启用</span>{% else %}<span class="status">已停用</span>{% endif %}
+            {% endif %}
+            {% if t.draft %}<span class="status WITHDRAWN">有草稿</span>{% endif %}
+          </h3>
+          {% if latest %}<small class="text-secondary">{{ t.departments.all|join:"、" }} · {{ latest.config.fields|length }} 个字段 · {{ latest.config.nodes|length }} 个节点</small>
+          {% else %}<small>尚未发布</small>{% endif %}
+          {% if t.draft and latest %}<div>待发布的草稿 · {{ t.draft.name|default:"未命名" }}</div>{% endif %}
+        </div>
+        <div class="actions">
+          <a class="btn btn-outline-primary" href="{% url 'workflow_edit' t.pk %}">编辑</a>
+          {% if latest %}
+            <a href="{% url 'workflow_versions' t.pk %}">查看版本</a>
+            <form method="post" action="{% url 'workflow_toggle' t.pk %}">
+              {% csrf_token %}<input type="hidden" name="revision" value="{{ t.revision }}">
+              {% if t.enabled %}<button class="btn btn-outline-danger">停用</button>
+              {% else %}<button class="btn btn-success">启用</button>{% endif %}
+            </form>
+          {% endif %}
+        </div>
+      </div>
+    {% endwith %}
+  {% empty %}
+    <p class="empty">暂无模板。点击“新建模板”开始设置字段和审批顺序。</p>
+  {% endfor %}
+</section>
+{% endblock %}

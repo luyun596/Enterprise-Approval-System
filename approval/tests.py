@@ -1,3 +1,5 @@
+import io
+from PIL import Image
 import os, tempfile, shutil, base64, uuid
 from decimal import Decimal
 from unittest.mock import patch
@@ -135,13 +137,19 @@ class BusinessTests(Fixtures,TestCase):
   a=self.app('reimbursement',self.reimbursement());a.related=travel;a.save();self.act(a,self.employee,'submit')
   b=self.app('reimbursement',self.reimbursement(),self.market);b.related=travel;b.save()
   with self.assertRaises(BusinessError):self.act(b,self.market,'submit')
- def upload_pdf(self,a,name='receipt.pdf',content=b'%PDF-1.4 Test receipt'):
+ def upload_pdf(self,a,name='receipt.pdf',content=None):
+  if content is None:
+   if not hasattr(self,'pdf_bytes'):
+    buffer=io.BytesIO()
+    Image.new('RGB',(8,8),'white').save(buffer,format='PDF')
+    self.pdf_bytes=buffer.getvalue()
+   content=self.pdf_bytes
   self.client.force_login(a.applicant)
   return self.client.post(f'/applications/{a.id}/upload/',{'file':SimpleUploadedFile(name,content,content_type='application/pdf')})
  def test_upload_and_protected_preview(self):
   a=self.app();r=self.upload_pdf(a);self.assertEqual(r.status_code,200);pk=r.json()['id']
   response=self.client.get(f'/attachments/{pk}/preview/');self.assertEqual(response.status_code,200)
-  self.assertEqual(b''.join(response.streaming_content),b'%PDF-1.4 Test receipt')
+  self.assertEqual(b''.join(response.streaming_content),self.pdf_bytes)
   self.client.force_login(self.market);self.assertEqual(self.client.get(f'/attachments/{pk}/download/').status_code,404)
  def test_masquerading_file_rejected(self):
   a=self.app();self.assertEqual(self.upload_pdf(a,content=b'not a pdf').status_code,400);self.assertEqual(self.upload_pdf(a,name='virus.exe').status_code,400)
@@ -167,7 +175,7 @@ class BusinessTests(Fixtures,TestCase):
  def test_html_escaping_and_all_pages(self):
   a=self.app();a.title='<script>alert(1)</script>';a.save();self.client.force_login(self.employee)
   r=self.client.get(f'/applications/{a.id}/');self.assertContains(r,'&lt;script&gt;');self.assertNotContains(r,'<script>alert(1)</script>')
-  for p in ['/','/applications/','/tasks/','/tasks/done/','/notifications/','/statistics/','/accounts/profile/','/accounts/password/','/independent-workflow/']:
+  for p in ['/','/applications/','/tasks/','/tasks/done/','/notifications/','/statistics/','/accounts/profile/','/accounts/password/','/workflow/']:
    self.assertEqual(self.client.get(p).status_code,200)
 
 class MySQLConcurrencyTests(Fixtures,TransactionTestCase):

@@ -1,0 +1,61 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="page-heading">
+  <div><p class="eyebrow">自定义审批 · V{{ version.number }} · {{ app.number }}</p>
+    <h1>{{ version.config.name }}</h1></div>
+  <a href="{% url 'detail' app.pk %}">查看已保存的草稿</a>
+</div>
+{% if old_version.pk != version.pk %}
+  <div class="alert alert-warning">模板已由 V{{ old_version.number }} 更新到 V{{ version.number }}。保存后会切换到新版，只保留标识、类型和选项仍匹配的内容。请核对新增必填项及附件。</div>
+{% endif %}
+<form method="post" enctype="multipart/form-data" class="standard-form">
+  {% csrf_token %}
+  <input type="hidden" name="version" value="{{ app.version }}">
+  <input type="hidden" name="template_version" value="{{ version.pk }}">
+  <section class="panel mb-3">
+    {% if version.config.description %}<div class="text-break">{{ version.config.description|linebreaks }}</div>{% endif %}
+    <p class="text-secondary"><span class="text-danger">*</span> 为提交时必填，草稿可留空。保存并预览后可提交审批。</p>
+    <div class="form-grid">
+      {% for f in rows %}
+        <div class="{% if f.type == 'textarea' or f.type == 'file' or f.type == 'radio' %}full{% endif %}">
+          <label for="input_{{ f.key }}">{{ f.label }} {% if f.required %}<span class="text-danger">*</span>{% endif %}</label>
+          {% if f.type == 'textarea' %}
+            <textarea id="input_{{ f.key }}" name="field_{{ f.key }}" maxlength="{{ f.limit }}">{{ f.value }}</textarea>
+          {% elif f.type == 'number' %}
+            <input type="number" step="0.01" id="input_{{ f.key }}" name="field_{{ f.key }}" value="{{ f.value }}" {% if f.min %}min="{{ f.min }}"{% endif %} {% if f.max %}max="{{ f.max }}"{% endif %}>
+            <small class="text-secondary">{% if f.min %}最小 {{ f.min }} · {% endif %}{% if f.max %}最大 {{ f.max }} · {% endif %}最多两位小数</small>
+          {% elif f.type == 'date' %}
+            <input type="date" id="input_{{ f.key }}" name="field_{{ f.key }}" value="{{ f.value }}">
+          {% elif f.type == 'radio' %}
+            <div class="actions mt-2" role="radiogroup" aria-label="{{ f.label }}">
+              {% for option in f.options %}
+                <label><input type="radio" {% if forloop.first %}id="input_{{ f.key }}"{% endif %} name="field_{{ f.key }}" value="{{ option }}" {% if option == f.value %}checked{% endif %}> {{ option }}</label>
+              {% endfor %}
+              {% if not f.required %}<label><input type="radio" name="field_{{ f.key }}" value="" {% if not f.value %}checked{% endif %}> 不选择</label>{% endif %}
+            </div>
+          {% elif f.type == 'file' %}
+            {% if f.attachment %}
+              <div class="actions my-2"><a href="{% url 'download' f.attachment.pk %}">{{ f.attachment.original_name }}</a>
+                <label><input type="checkbox" name="remove_{{ f.key }}"> 保存时移除</label></div>
+            {% endif %}
+            <input id="input_{{ f.key }}" type="file" accept=".pdf,.jpg,.jpeg,.png" name="field_{{ f.key }}">
+            <small class="text-secondary">支持 PDF、JPEG、PNG，每项一个文件，最大 10 MiB。保存后替换原文件。</small>
+          {% else %}
+            <input id="input_{{ f.key }}" name="field_{{ f.key }}" value="{{ f.value }}" maxlength="{{ f.limit }}">
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+  <section class="panel mb-3">
+    <h2>审批顺序</h2>
+    <ol class="mb-0">{% for n in version.config.nodes %}
+      <li>{{ n.name }} · {% if n.rule == 'head' %}申请人所在部门负责人{% else %}{{ n.person }}{% endif %}</li>
+    {% endfor %}</ol>
+  </section>
+  <div class="save-bar">
+    <button class="btn btn-outline-primary" name="next" value="edit">保存草稿</button>
+    <button class="btn btn-primary" name="next" value="detail">保存并预览</button>
+  </div>
+</form>
+{% endblock %}

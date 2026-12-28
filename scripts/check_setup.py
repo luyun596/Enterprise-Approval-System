@@ -51,12 +51,15 @@ for url in ["/accounts/login/", "/accounts/register/"]:
     assert client.get(url).status_code == 200, url
 assert client.get("/").status_code == 302
 client.force_login(User.objects.get(username="employee"))
-for url in ["/", "/applications/", "/tasks/", "/tasks/done/", "/notifications/", "/statistics/", "/accounts/profile/", "/independent-workflow/"]:
+for url in ["/", "/applications/", "/tasks/", "/tasks/done/", "/notifications/", "/statistics/", "/accounts/profile/", "/workflow/"]:
     assert client.get(url).status_code == 200, url
 assert client.get("/manage/").status_code == 403
+assert client.get("/workflow/templates/").status_code == 403
 client.force_login(User.objects.get(username="admin"))
 assert client.get("/manage/").status_code == 200
-for asset in ["vendor/bootstrap.min.css", "app.css", "app.js", "editor.js"]:
+assert client.get("/workflow/templates/").status_code == 200
+assert client.get("/workflow/templates/new/").status_code == 200
+for asset in ["vendor/bootstrap.min.css", "app.css", "app.js", "editor.js", "workflow-designer.js"]:
     assert finders.find(asset), asset
 print("PASS: fresh migrations, repeatable seed, public/authenticated pages and local assets")
 '''
@@ -85,7 +88,7 @@ print("PASS: fresh migrations, repeatable seed, public/authenticated pages and l
                     if time.monotonic() > deadline:
                         raise RuntimeError("HTTP readiness timed out")
                     time.sleep(0.2)
-            for asset in ["app.css", "app.js", "editor.js", "vendor/bootstrap.min.css"]:
+            for asset in ["app.css", "app.js", "editor.js", "workflow-designer.js", "vendor/bootstrap.min.css"]:
                 with urlopen(f"http://127.0.0.1:{port}/static/{asset}", timeout=5) as response:
                     assert response.status == 200, asset
                     assert response.read(100), asset
