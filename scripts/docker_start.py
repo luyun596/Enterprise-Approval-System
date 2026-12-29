@@ -1,11 +1,25 @@
-import os, subprocess, sys
+import os
+import sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
-os.environ.setdefault('DJANGO_SETTINGS_MODULE','config.settings')
-subprocess.run([sys.executable,'manage.py','migrate','--noinput'],check=True)
-subprocess.run([sys.executable,'manage.py','collectstatic','--noinput'],check=True)
-from config.wsgi import application
+
 from django.contrib.staticfiles.handlers import StaticFilesHandler
+from django.core.management import call_command
+from django.db import connections
 from waitress import serve
-# 课程演示：只包装公开static文件，私有附件始终经过受控视图。
-serve(StaticFilesHandler(application),host='0.0.0.0',port=8000,threads=8)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config.wsgi import application
+from approval.models import User
+
+
+def main():
+    call_command('migrate', interactive=False)
+    if os.getenv('DEMO_PASSWORD') and not User.objects.exists():
+        call_command('seed_demo')
+    call_command('collectstatic', interactive=False, verbosity=0)
+    connections.close_all()
+    serve(StaticFilesHandler(application), host='0.0.0.0', port=8000, threads=8)
+
+
+if __name__ == '__main__':
+    main()

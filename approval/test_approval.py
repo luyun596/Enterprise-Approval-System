@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import connection, connections
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import Client, TestCase, TransactionTestCase, override_settings
 
 from .models import ActionRequest, ApproverAssignment, Audit, Notification, User
 from .services import BusinessError, transition
@@ -266,3 +266,40 @@ class ApprovalRaceTests(Fixtures, TransactionTestCase):
         self.assertEqual(final.status, 'APPROVED' if app.status == 'APPROVED' else 'CANCELLED')
         self.assertEqual(Notification.objects.filter(application=app).count(),
                          3 if app.status == 'APPROVED' else 4)
+
+    def submit_twice(self, first_key, second_key):
+        draft = self.app()
+        clients = [Client(), Client()]
+        for client in clients:
+            client.force_login(self.employee)
+        barrier = Barrier(2)
+
+        def submit(client, key):
+            try:
+                barrier.wait(timeout=10)
+                response = client.post(f'/applications/{draft.pk}/action/submit/', {
+                    'version': draft.version, 'action_key': key,
+                })
+                return response.status_code
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(submit, clients[0], first_key)
+            second = pool.submit(submit, clients[1], second_key)
+            results = sorted([first.result(), second.result()])
+
+        draft.refresh_from_db()
+        self.assertEqual(draft.status, 'IN_REVIEW')
+        self.assertEqual(draft.version, 1)
+        self.assertEqual(draft.records.get().action, 'submit')
+        self.assertEqual(ActionRequest.objects.filter(application=draft).count(), 1)
+        self.assertEqual(list(draft.nodes.values_list('status', flat=True)), ['PENDING', 'WAITING'])
+        self.assertEqual(Notification.objects.get(application=draft).recipient, self.head)
+        return results
+
+    def test_two_tabs_submit_one_draft(self):
+        self.assertEqual(self.submit_twice('tab-one', 'tab-two'), [302, 409])
+
+    def test_concurrent_submit_retry(self):
+        self.assertEqual(self.submit_twice('retry', 'retry'), [302, 302])
